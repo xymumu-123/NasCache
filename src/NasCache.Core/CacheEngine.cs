@@ -30,7 +30,9 @@ public sealed class CacheEngine : IDisposable
     public long CachedChunkBytes => _chunks.TotalBytes;
     public int CachedChunkCount => _chunks.ChunkCount;
     public long RamCachedBytes => _ram?.TotalBytes ?? 0;
-    public int RamCachedFileCount => _ram?.Count ?? 0;
+    public int RamCachedFileCount => _ram?.FileStats.Count ?? 0;
+    public long RamChunkBytes => _ram?.ChunkStats.Bytes ?? 0;
+    public int RamChunkCount => _ram?.ChunkStats.Count ?? 0;
 
     /// <summary>统计刷新回调（控制台/UI）。</summary>
     public Action<CacheStatsSnapshot>? OnStats;
@@ -41,9 +43,9 @@ public sealed class CacheEngine : IDisposable
         _log = log;
         _stats = new CacheStats();
         _ssd = new SsdCacheStore(options, _stats, log);
-        _chunks = new ChunkCacheStore(options, _stats, log) { OnCommitted = EnforceCapacity };
         if (options.RamCacheEnabled && options.RamCacheSizeBytes > 0)
             _ram = new RamCacheStore(options.RamCacheSizeBytes);
+        _chunks = new ChunkCacheStore(options, _stats, log, _ram) { OnCommitted = EnforceCapacity };
 
         var interval = TimeSpan.FromSeconds(Math.Max(1, options.StatsIntervalSeconds));
         _timer = new Timer(_ => Maintenance(), null, interval, interval);
@@ -119,7 +121,9 @@ public sealed class CacheEngine : IDisposable
             if (entry != null)
             {
                 var cachedStamp = entry.Stamp;
-                if (_ram != null && _ram.TryGet(virtualPath, out var ramStamp, out var data) && ramStamp.Equals(cachedStamp))
+                if (_ram != null &&
+                    _ram.TryGet(RamCacheStore.FileKey(virtualPath), out var ramStamp, out var data) &&
+                    ramStamp.Equals(cachedStamp))
                 {
                     _stats.RecordOpen(true);
                     return new MemoryReadHandle(data, cachedStamp, _stats);
@@ -282,7 +286,7 @@ public sealed class CacheEngine : IDisposable
     /// <summary>文件被写入、删除或重命名后让对应缓存立即失效。</summary>
     public void Invalidate(string virtualPath)
     {
-        _ram?.Remove(virtualPath);
+        _ram?.RemoveOwner(virtualPath);
         _stampChecks.TryRemove(virtualPath, out _);
         _ssd.Remove(virtualPath, "后端写入/删除/重命名");
         _chunks.Invalidate(virtualPath, "后端写入/删除/重命名");
@@ -313,15 +317,20 @@ public sealed class CacheEngine : IDisposable
     }
 
     public CacheStatsSnapshot Snapshot() =>
-        _stats.Snapshot(_ssd.TotalBytes, _ssd.Count, _ram?.TotalBytes ?? 0, _ram?.Count ?? 0,
-            _chunks.TotalBytes, _chunks.ChunkCount);
+        _stats.Snapshot(
+            _ssd.TotalBytes, _ssd.Count,
+            _chunks.TotalBytes, _chunks.ChunkCount,
+            _ram?.TotalBytes ?? 0,
+            _ram?.FileStats ?? (0, 0),
+            _ram?.ChunkStats ?? (0, 0));
 
     private void MaybePromote(CacheEntry entry)
     {
         if (_ram == null || !_options.RamCacheEnabled) return;
         if (entry.Length <= 0 || entry.Length > _options.RamMaxFileSizeBytes) return;
         if (entry.Hits < 2) return;
-        if (_ram.Contains(entry.VirtualPath)) return;
+        var ramKey = RamCacheStore.FileKey(entry.VirtualPath);
+        if (_ram.Contains(ramKey)) return;
 
         lock (_promoteLock)
         {
@@ -335,7 +344,7 @@ public sealed class CacheEngine : IDisposable
                 var bytes = File.ReadAllBytes(entry.BlobPath);
                 if (bytes.Length == entry.Length)
                 {
-                    _ram.Put(entry.VirtualPath, entry.Stamp, bytes);
+                    _ram.Put(ramKey, entry.VirtualPath, entry.Stamp, bytes);
                     _log.Debug($"已提升到 RAM 缓存：{entry.VirtualPath}（{CacheStatsSnapshot.FormatSize(bytes.Length)}）");
                 }
             }

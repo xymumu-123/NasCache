@@ -16,14 +16,20 @@ public sealed class CacheOptions
     public string CacheDirectory { get; set; } = @"D:\NasCache";
 
     /// <summary>SSD 缓存容量上限（GB）。0 表示不限制。</summary>
-    public double SsdCacheSizeGb { get; set; } = 200;
+    public double SsdCacheSizeGb { get; set; } = 5;
 
     public bool RamCacheEnabled { get; set; } = true;
 
-    public int RamCacheSizeMb { get; set; } = 4096;
+    public int RamCacheSizeMb { get; set; } = 1024;
 
     /// <summary>允许进入 RAM 缓存的最大单文件尺寸。超过则只进 SSD。</summary>
     public int RamMaxFileSizeMb { get; set; } = 64;
+
+    /// <summary>
+    /// 大文件的块在 SSD 中被命中多少次后提升进 RAM。0 表示热块不进入内存。
+    /// 只统计 SSD 命中，顺序读与首次回源不会触发提升。
+    /// </summary>
+    public int RamChunkPromoteHits { get; set; } = 3;
 
     /// <summary>
     /// 允许进入缓存的单文件上限（MB），超过则直读后端不缓存。0 表示不限制。
@@ -115,6 +121,7 @@ public sealed class CacheOptions
         if (SsdCacheSizeGb < 0) SsdCacheSizeGb = 0;
         if (RamCacheSizeMb < 0) RamCacheSizeMb = 0;
         if (RamMaxFileSizeMb < 0) RamMaxFileSizeMb = 0;
+        if (RamChunkPromoteHits < 0) RamChunkPromoteHits = 0;
         if (BlockSizeKb <= 0) BlockSizeKb = 1024;
         if (BackendReadConcurrency <= 0) BackendReadConcurrency = 4;
         if (ValidateTtlSeconds < 0) ValidateTtlSeconds = 0;

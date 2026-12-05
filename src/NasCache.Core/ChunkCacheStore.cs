@@ -4,6 +4,19 @@ using System.Threading.Channels;
 
 namespace NasCache.Core;
 
+/// <summary>块缓存的命中层级。</summary>
+public enum ChunkReadResult
+{
+    /// <summary>未命中，需要回源。</summary>
+    Miss = 0,
+
+    /// <summary>从 SSD 块缓存命中。</summary>
+    Ssd = 1,
+
+    /// <summary>从 RAM 热块命中。</summary>
+    Ram = 2,
+}
+
 /// <summary>块缓存中某个大文件的状态快照。</summary>
 public readonly record struct ChunkFileInfo(long Length, long LastWriteUtcTicks, int ChunkCount);
 
@@ -19,6 +32,7 @@ public sealed class ChunkCacheStore : IDisposable
     {
         public int Length;
         public long LastAccessUtcTicks;
+        public int Hits;
     }
 
     private sealed class FileSet
@@ -47,9 +61,11 @@ public sealed class ChunkCacheStore : IDisposable
     private readonly object _sync = new();
     private readonly Dictionary<string, FileSet> _sets = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _promoting = new(StringComparer.OrdinalIgnoreCase);
     private readonly CacheOptions _options;
     private readonly CacheStats _stats;
     private readonly Log _log;
+    private readonly RamCacheStore? _ram;
     private readonly Channel<ChunkWrite> _writes;
     private readonly Task _writer;
 
@@ -63,11 +79,12 @@ public sealed class ChunkCacheStore : IDisposable
     /// <summary>块落盘后的通知，宿主据此重新核算 SSD 容量。</summary>
     public Action? OnCommitted;
 
-    public ChunkCacheStore(CacheOptions options, CacheStats stats, Log log)
+    public ChunkCacheStore(CacheOptions options, CacheStats stats, Log log, RamCacheStore? ram)
     {
         _options = options;
         _stats = stats;
         _log = log;
+        _ram = ram;
         ChunksDirectory = Path.Combine(options.CacheDirectory, "chunks");
         TempDirectory = Path.Combine(options.CacheDirectory, "temp");
         _writes = Channel.CreateBounded<ChunkWrite>(new BoundedChannelOptions(256)
@@ -223,39 +240,100 @@ public sealed class ChunkCacheStore : IDisposable
         }
     }
 
-    /// <summary>从块缓存读取，未命中返回 false（调用方回源）。</summary>
-    public bool TryRead(string virtualPath, int index, Span<byte> destination, int offsetInChunk)
+    /// <summary>
+    /// 读取一个块：先查 RAM 热块，再查 SSD 块缓存。未命中返回 Miss（调用方回源）。
+    /// SSD 命中会累计该块的热度，达到阈值后异步提升到 RAM。
+    /// </summary>
+    public ChunkReadResult TryRead(string virtualPath, int index, Span<byte> destination, int offsetInChunk)
     {
+        var ramKey = RamCacheStore.ChunkKey(virtualPath, ChunkSize, index);
+        if (_ram != null && _ram.TryGet(ramKey, out _, out var cached) &&
+            offsetInChunk >= 0 && offsetInChunk < cached.Length)
+        {
+            var copy = Math.Min(destination.Length, cached.Length - offsetInChunk);
+            cached.AsSpan(offsetInChunk, copy).CopyTo(destination[..copy]);
+            if (copy < destination.Length) destination[copy..].Clear();
+            return ChunkReadResult.Ram;
+        }
+
         string path;
         int length;
+        int hits;
         lock (_sync)
         {
-            if (!_sets.TryGetValue(virtualPath, out var set)) return false;
-            if (set.ChunkSize != ChunkSize) return false;
-            if (!set.Chunks.TryGetValue(index, out var chunk)) return false;
+            if (!_sets.TryGetValue(virtualPath, out var set)) return ChunkReadResult.Miss;
+            if (set.ChunkSize != ChunkSize) return ChunkReadResult.Miss;
+            if (!set.Chunks.TryGetValue(index, out var chunk)) return ChunkReadResult.Miss;
 
             chunk.LastAccessUtcTicks = DateTime.UtcNow.Ticks;
+            chunk.Hits++;
+            hits = chunk.Hits;
             path = Path.Combine(set.Directory, index + ".bin");
             length = chunk.Length;
         }
 
-        if (offsetInChunk < 0 || offsetInChunk >= length) return false;
+        if (offsetInChunk < 0 || offsetInChunk >= length) return ChunkReadResult.Miss;
 
         var want = Math.Min(destination.Length, length - offsetInChunk);
+        int read;
         try
         {
             using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
-            var read = RandomAccess.Read(handle, destination[..want], offsetInChunk);
+            read = RandomAccess.Read(handle, destination[..want], offsetInChunk);
             if (read < want) destination.Slice(Math.Max(read, 0), want - Math.Max(read, 0)).Clear();
-            return read > 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _log.Debug($"块缓存不可读，转为回源：{virtualPath} 块 {index}：{ex.Message}");
             DropChunk(virtualPath, index);
-            return false;
+            return ChunkReadResult.Miss;
         }
+
+        if (read <= 0) return ChunkReadResult.Miss;
+        if (hits >= _options.RamChunkPromoteHits) MaybePromoteToRam(virtualPath, index);
+        return ChunkReadResult.Ssd;
+    }
+
+    /// <summary>把被反复命中的块异步复制到 RAM。只在 SSD 命中达到阈值后调用。</summary>
+    private void MaybePromoteToRam(string virtualPath, int index)
+    {
+        if (_ram == null || _options.RamChunkPromoteHits <= 0) return;
+
+        var key = RamCacheStore.ChunkKey(virtualPath, ChunkSize, index);
+        if (_ram.Contains(key)) return;
+
+        string path;
+        int expected;
+        lock (_sync)
+        {
+            if (!_sets.TryGetValue(virtualPath, out var set)) return;
+            if (!set.Chunks.TryGetValue(index, out var chunk)) return;
+            if (!_promoting.Add(key)) return;
+            path = Path.Combine(set.Directory, index + ".bin");
+            expected = chunk.Length;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var bytes = File.ReadAllBytes(path);
+                if (bytes.Length == expected)
+                {
+                    _ram.Put(key, virtualPath, default, bytes);
+                    _log.Debug($"热块已提升到 RAM：{virtualPath} 块 {index}（{CacheStatsSnapshot.FormatSize(bytes.Length)}）");
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Debug($"热块 RAM 提升失败 {virtualPath} 块 {index}：{ex.Message}");
+            }
+            finally
+            {
+                lock (_sync) _promoting.Remove(key);
+            }
+        });
     }
 
     /// <summary>

@@ -30,6 +30,7 @@ public sealed class MainForm : Form
     private readonly CheckBox _chkReadOnly = new();
     private readonly CheckBox _chkMinimizeTray = new();
     private readonly CheckBox _chkAutoStart = new();
+    private readonly Label _lblRatioHint = new();
     private readonly Label _lblStatus = new();
     private readonly Label _lblHit = new();
     private readonly Label _lblRead = new();
@@ -106,11 +107,11 @@ public sealed class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 8,
+            RowCount = 9,
             Margin = Padding.Empty,
         };
         settingsRows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        for (var i = 0; i < 8; i++) settingsRows.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (var i = 0; i < 9; i++) settingsRows.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _cboSource.DropDownStyle = ComboBoxStyle.DropDown;
         _cboSource.Width = 360;
@@ -140,13 +141,13 @@ public sealed class MainForm : Form
         _numSsdGb.Width = 70;
         _numSsdGb.Minimum = 1;
         _numSsdGb.Maximum = 10000;
-        _numSsdGb.Value = 200;
+        _numSsdGb.Value = 5;
 
         _numRamMb.Width = 90;
         _numRamMb.Minimum = 0;
         _numRamMb.Maximum = 262144;
         _numRamMb.Increment = 256;
-        _numRamMb.Value = 2048;
+        _numRamMb.Value = 1024;
 
         _numMaxFileMb.Width = 90;
         _numMaxFileMb.Minimum = 0;
@@ -189,6 +190,10 @@ public sealed class MainForm : Form
             _rdoSsdOnly,
             _rdoRamSsd), 0, 3);
 
+        _lblRatioHint.AutoSize = true;
+        _lblRatioHint.ForeColor = Color.Gray;
+        _lblRatioHint.Margin = new Padding(0, 2, 10, 2);
+
         settingsRows.Controls.Add(NewRow(
             NewLabel("SSD 上限："),
             _numSsdGb,
@@ -197,20 +202,22 @@ public sealed class MainForm : Form
             _numRamMb,
             NewLabel("MB")), 0, 4);
 
+        settingsRows.Controls.Add(NewRow(_lblRatioHint), 0, 5);
+
         settingsRows.Controls.Add(NewRow(
             NewLabel("缓存选项："),
             _chkPrefetch,
-            _chkReadOnly), 0, 5);
+            _chkReadOnly), 0, 6);
 
         settingsRows.Controls.Add(NewRow(
             NewLabel("单文件上限："),
             _numMaxFileMb,
-            NewLabel("MB（0 = 不限，超过直读 NAS 不缓存）", Color.Gray)), 0, 6);
+            NewLabel("MB（0 = 不限，超过直读 NAS 不缓存）", Color.Gray)), 0, 7);
 
         settingsRows.Controls.Add(NewRow(
             NewLabel("程序选项："),
             _chkMinimizeTray,
-            _chkAutoStart), 0, 7);
+            _chkAutoStart), 0, 8);
 
         settings.Controls.Add(settingsRows);
 
@@ -242,8 +249,18 @@ public sealed class MainForm : Form
                 : "已关闭开机自启");
         };
 
-        _rdoSsdOnly.CheckedChanged += (_, _) => _numRamMb.Enabled = _rdoRamSsd.Checked;
-        _rdoRamSsd.CheckedChanged += (_, _) => _numRamMb.Enabled = _rdoRamSsd.Checked;
+        _rdoSsdOnly.CheckedChanged += (_, _) =>
+        {
+            _numRamMb.Enabled = _rdoRamSsd.Checked;
+            UpdateRatioHint();
+        };
+        _rdoRamSsd.CheckedChanged += (_, _) =>
+        {
+            _numRamMb.Enabled = _rdoRamSsd.Checked;
+            UpdateRatioHint();
+        };
+        _numSsdGb.ValueChanged += (_, _) => UpdateRatioHint();
+        _numRamMb.ValueChanged += (_, _) => UpdateRatioHint();
 
         // 状态区
         var status = new GroupBox
@@ -400,6 +417,38 @@ public sealed class MainForm : Form
         SystemEvents.SessionEnding += (_, _) => _exitRequested = true;
     }
 
+    /// <summary>按内存/SSD 上限给出容量比例提示（建议 SSD ≥ 内存 × 5）。</summary>
+    private void UpdateRatioHint()
+    {
+        if (!_rdoRamSsd.Checked)
+        {
+            _lblRatioHint.Text = "提示：只用 SSD 时建议不低于 5GB";
+            _lblRatioHint.ForeColor = Color.Gray;
+            return;
+        }
+
+        var ramMb = (double)_numRamMb.Value;
+        var ssdMb = (double)_numSsdGb.Value * 1024d;
+        if (ramMb <= 0)
+        {
+            _lblRatioHint.Text = "提示：内存上限为 0，实际只使用 SSD";
+            _lblRatioHint.ForeColor = Color.Gray;
+            return;
+        }
+
+        var ratio = ssdMb / ramMb;
+        if (ratio < 5)
+        {
+            _lblRatioHint.Text = $"提示：建议 SSD ≥ 内存 × 5（当前约 1:{ratio:0.#}）";
+            _lblRatioHint.ForeColor = Color.FromArgb(196, 96, 0);
+        }
+        else
+        {
+            _lblRatioHint.Text = $"提示：内存:SSD ≈ 1:{ratio:0.#}，比例合理（建议 ≥ 1:5）";
+            _lblRatioHint.ForeColor = Color.Gray;
+        }
+    }
+
     private static FlowLayoutPanel NewRow(params Control[] controls)
     {
         var row = new FlowLayoutPanel
@@ -458,6 +507,7 @@ public sealed class MainForm : Form
         _rdoRamSsd.Checked = options.RamCacheEnabled;
         _rdoSsdOnly.Checked = !options.RamCacheEnabled;
         _numRamMb.Enabled = options.RamCacheEnabled;
+        UpdateRatioHint();
         _chkPrefetch.Checked = options.PrefetchOnOpen;
         _chkReadOnly.Checked = options.ReadOnly;
         _numMaxFileMb.Value = Clamp((decimal)options.MaxCacheFileSizeMb, _numMaxFileMb.Minimum, _numMaxFileMb.Maximum);
@@ -822,7 +872,10 @@ public sealed class MainForm : Form
             ? $"{CacheStatsSnapshot.FormatSize(totalSsdBytes)} / 不限"
             : $"{CacheStatsSnapshot.FormatSize(totalSsdBytes)} / {CacheStatsSnapshot.FormatSize(options.SsdCacheSizeBytes)}");
         _lblRam.Text = "RAM 已用：" + (options.RamCacheEnabled
-            ? $"{CacheStatsSnapshot.FormatSize(snapshot.RamCachedBytes)} / {options.RamCacheSizeMb} MB"
+            ? $"{CacheStatsSnapshot.FormatSize(snapshot.RamCachedBytes)} / {options.RamCacheSizeMb} MB" +
+              (snapshot.RamChunkBytes > 0
+                  ? $"（热块 {CacheStatsSnapshot.FormatSize(snapshot.RamChunkBytes)}）"
+                  : string.Empty)
             : "未启用");
         _lblFiles.Text = $"缓存文件：{snapshot.CachedFiles.ToString(CultureInfo.InvariantCulture)}" +
                          $"（大文件块：{snapshot.ChunkCachedChunks.ToString(CultureInfo.InvariantCulture)}）";
