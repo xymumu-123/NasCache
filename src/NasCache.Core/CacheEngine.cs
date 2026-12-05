@@ -1,0 +1,386 @@
+using System.Collections.Concurrent;
+
+namespace NasCache.Core;
+
+/// <summary>
+/// 缓存管理层：负责命中判断、后端校验、RAM/SSD 分层、并发填充会话与统计。
+/// 小文件按「整文件」缓存；超过单文件上限的大文件走块级缓存，只缓存重复随机访问的块。
+/// </summary>
+public sealed class CacheEngine : IDisposable
+{
+    private readonly CacheOptions _options;
+    private readonly CacheStats _stats;
+    private readonly Log _log;
+    private readonly SsdCacheStore _ssd;
+    private readonly ChunkCacheStore _chunks;
+    private readonly RamCacheStore? _ram;
+
+    private readonly ConcurrentDictionary<string, FillSession> _fills = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, StampCheck> _stampChecks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _fillLock = new();
+    private readonly object _promoteLock = new();
+    private readonly HashSet<string> _promoting = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Timer _timer;
+    private int _disposed;
+
+    public CacheOptions Options => _options;
+    public CacheStats Stats => _stats;
+    public long CachedBytes => _ssd.TotalBytes;
+    public int CachedFileCount => _ssd.Count;
+    public long CachedChunkBytes => _chunks.TotalBytes;
+    public int CachedChunkCount => _chunks.ChunkCount;
+    public long RamCachedBytes => _ram?.TotalBytes ?? 0;
+    public int RamCachedFileCount => _ram?.Count ?? 0;
+
+    /// <summary>统计刷新回调（控制台/UI）。</summary>
+    public Action<CacheStatsSnapshot>? OnStats;
+
+    public CacheEngine(CacheOptions options, Log log)
+    {
+        _options = options;
+        _log = log;
+        _stats = new CacheStats();
+        _ssd = new SsdCacheStore(options, _stats, log);
+        _chunks = new ChunkCacheStore(options, _stats, log) { OnCommitted = EnforceCapacity };
+        if (options.RamCacheEnabled && options.RamCacheSizeBytes > 0)
+            _ram = new RamCacheStore(options.RamCacheSizeBytes);
+
+        var interval = TimeSpan.FromSeconds(Math.Max(1, options.StatsIntervalSeconds));
+        _timer = new Timer(_ => Maintenance(), null, interval, interval);
+    }
+
+    public void Initialize()
+    {
+        _ssd.Initialize();
+        _chunks.Initialize();
+        EnforceCapacity();
+    }
+
+    /// <summary>
+    /// 整文件缓存与块缓存共用 SSD 上限。超出时先淘汰块缓存（可随时重取），
+    /// 保住小文件的整文件缓存。
+    /// </summary>
+    private void EnforceCapacity()
+    {
+        var limit = _options.SsdCacheSizeBytes;
+        if (limit == long.MaxValue) return;
+
+        var chunkBudget = Math.Max(0, limit - _ssd.TotalBytes);
+        if (_chunks.TotalBytes > chunkBudget) _chunks.EvictToLimit(chunkBudget);
+
+        var fileBudget = Math.Max(0, limit - _chunks.TotalBytes);
+        if (_ssd.TotalBytes > fileBudget) _ssd.EvictToLimit(fileBudget);
+    }
+
+    private readonly record struct StampCheck(FileStamp Stamp, FileMetadata Metadata, long CheckedUtcTicks);
+
+    private readonly record struct ProbeResult(bool Missing, FileStamp? Stamp, FileMetadata Metadata);
+
+    /// <summary>
+    /// 打开一个只读句柄。命中返回本地数据；未命中从后端读取并同时填充缓存。
+    /// </summary>
+    public ICachedReadHandle OpenRead(string virtualPath, string backendPath)
+    {
+        var entry = _ssd.Find(virtualPath);
+        if (entry != null)
+        {
+            if (_options.ValidateOnOpen && !HasFreshStamp(virtualPath, entry.Stamp))
+            {
+                var check = Probe(backendPath);
+                if (check.Missing)
+                {
+                    Invalidate(virtualPath);
+                    throw new FileNotFoundException($"后端已不存在该文件：{backendPath}", backendPath);
+                }
+
+                if (check.Stamp is { } stamp)
+                {
+                    if (!entry.Matches(stamp))
+                    {
+                        _log.Debug($"后端文件已变化，重建缓存：{virtualPath}");
+                        Invalidate(virtualPath);
+                        entry = null;
+                    }
+                    else
+                    {
+                        RememberStamp(virtualPath, stamp, check.Metadata);
+                    }
+                }
+                else if (!_options.ServeStaleWhenBackendUnavailable)
+                {
+                    throw new IOException($"后端暂时不可访问：{backendPath}");
+                }
+                else
+                {
+                    _log.Warn($"后端暂时不可访问，继续使用已有缓存：{virtualPath}");
+                }
+            }
+
+            if (entry != null)
+            {
+                var cachedStamp = entry.Stamp;
+                if (_ram != null && _ram.TryGet(virtualPath, out var ramStamp, out var data) && ramStamp.Equals(cachedStamp))
+                {
+                    _stats.RecordOpen(true);
+                    return new MemoryReadHandle(data, cachedStamp, _stats);
+                }
+
+                var blobHandle = TryOpenBlob(entry);
+                if (blobHandle != null)
+                {
+                    entry.Touch();
+                    _stats.RecordOpen(true);
+                    return blobHandle;
+                }
+
+                // 缓存对象刚好被淘汰：退回未命中路径重新填充
+                entry = null;
+            }
+        }
+
+        var probe = Probe(backendPath);
+        if (probe.Missing)
+        {
+            _stats.RecordOpen(false);
+            throw new FileNotFoundException($"后端不存在该文件：{backendPath}", backendPath);
+        }
+        if (probe.Stamp is not { } fresh)
+        {
+            _stats.RecordOpen(false);
+            throw new IOException($"后端不可访问：{backendPath}");
+        }
+        RememberStamp(virtualPath, fresh, probe.Metadata);
+
+        if (fresh.Length == 0)
+        {
+            _stats.RecordOpen(false);
+            return new MemoryReadHandle(Array.Empty<byte>(), fresh, _stats);
+        }
+
+        if (fresh.Length > _options.MaxCacheFileSizeBytes)
+        {
+            // 大文件：只做块级缓存，不整文件预取；后端版本变化时整组块立即作废
+            var info = _chunks.Find(virtualPath);
+            if (info is { } cached && (cached.Length != fresh.Length || cached.LastWriteUtcTicks != fresh.LastWriteUtcTicks))
+            {
+                _chunks.Invalidate(virtualPath, "后端文件已变化");
+                info = null;
+            }
+
+            var hasChunks = info is { ChunkCount: > 0 };
+            _chunks.EnsureFile(virtualPath, fresh);
+            _stats.RecordOpen(hasChunks);
+            _log.Debug(hasChunks
+                ? $"大文件使用块缓存：{virtualPath}（已缓存 {info!.Value.ChunkCount} 块）"
+                : $"大文件默认直接走后端，重复随机访问的块才会缓存：{virtualPath}（{CacheStatsSnapshot.FormatSize(fresh.Length)}）");
+            return new ChunkedReadHandle(virtualPath, backendPath, fresh, _options, _stats, _log, _chunks);
+        }
+
+        _stats.RecordOpen(false);
+
+        FillSession session;
+        lock (_fillLock)
+        {
+            if (_fills.TryGetValue(virtualPath, out var existing))
+            {
+                if (existing.Stamp.Equals(fresh))
+                {
+                    session = existing;
+                }
+                else
+                {
+                    existing.Abandon();
+                    _fills.TryRemove(virtualPath, out _);
+                    session = CreateFillLocked(virtualPath, backendPath, fresh);
+                }
+            }
+            else
+            {
+                session = CreateFillLocked(virtualPath, backendPath, fresh);
+            }
+
+            session.AddRef();
+        }
+
+        return session;
+    }
+
+    private BlobReadHandle? TryOpenBlob(CacheEntry entry)
+    {
+        try
+        {
+            return new BlobReadHandle(entry, _stats, MaybePromote);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            _log.Debug($"缓存对象不可读，转为重新填充：{entry.VirtualPath}：{ex.Message}");
+            return null;
+        }
+    }
+
+    private FillSession CreateFillLocked(string virtualPath, string backendPath, FileStamp stamp)
+    {
+        var session = new FillSession(virtualPath, backendPath, stamp, _options, _stats, _log, _ssd, OnFillCompleted);
+        _fills[virtualPath] = session;
+        _log.Debug($"缓存未命中，开始填充：{virtualPath}（{CacheStatsSnapshot.FormatSize(stamp.Length)}）");
+        session.Start();
+        return session;
+    }
+
+    private void OnFillCompleted(FillSession session, CacheEntry entry)
+    {
+        lock (_fillLock)
+        {
+            if (_fills.TryGetValue(session.VirtualPath, out var current) && ReferenceEquals(current, session))
+                _fills.TryRemove(session.VirtualPath, out _);
+        }
+
+        if (_stampChecks.TryGetValue(session.VirtualPath, out var check))
+            _stampChecks[session.VirtualPath] = check with { CheckedUtcTicks = DateTime.UtcNow.Ticks };
+        EnforceCapacity();
+        _log.Debug($"缓存填充完成：{session.VirtualPath}");
+    }
+
+    private bool HasFreshStamp(string virtualPath, FileStamp expected)
+    {
+        if (!_stampChecks.TryGetValue(virtualPath, out var check)) return false;
+        if (!check.Stamp.Equals(expected)) return false;
+        var age = DateTime.UtcNow - new DateTime(check.CheckedUtcTicks, DateTimeKind.Utc);
+        return age <= TimeSpan.FromSeconds(Math.Max(0, _options.ValidateTtlSeconds));
+    }
+
+    private void RememberStamp(string virtualPath, FileStamp stamp, FileMetadata metadata) =>
+        _stampChecks[virtualPath] = new StampCheck(stamp, metadata, DateTime.UtcNow.Ticks);
+
+    /// <summary>返回打开时缓存的元数据；过期则返回 null，让调用方重新 stat。</summary>
+    public FileMetadata? TryGetMetadata(string virtualPath)
+    {
+        if (!_stampChecks.TryGetValue(virtualPath, out var check)) return null;
+        var age = DateTime.UtcNow - new DateTime(check.CheckedUtcTicks, DateTimeKind.Utc);
+        return age <= TimeSpan.FromSeconds(Math.Max(_options.ValidateTtlSeconds, 5)) ? check.Metadata : null;
+    }
+
+    private ProbeResult Probe(string backendPath)
+    {
+        try
+        {
+            var info = new FileInfo(backendPath);
+            if (info.Exists) return new ProbeResult(false, FileStamp.FromFileInfo(info), FileMetadata.FromFileInfo(info));
+
+            var parent = Path.GetDirectoryName(backendPath);
+            if (parent != null && Directory.Exists(parent)) return new ProbeResult(true, null, default);
+
+            // 父目录也看不到：多半是共享离线/无法访问，而不是文件被删除
+            return new ProbeResult(false, null, default);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return new ProbeResult(false, null, default);
+        }
+    }
+
+    /// <summary>文件被写入、删除或重命名后让对应缓存立即失效。</summary>
+    public void Invalidate(string virtualPath)
+    {
+        _ram?.Remove(virtualPath);
+        _stampChecks.TryRemove(virtualPath, out _);
+        _ssd.Remove(virtualPath, "后端写入/删除/重命名");
+        _chunks.Invalidate(virtualPath, "后端写入/删除/重命名");
+
+        lock (_fillLock)
+        {
+            if (_fills.TryGetValue(virtualPath, out var session))
+            {
+                session.Abandon();
+                _fills.TryRemove(virtualPath, out _);
+            }
+        }
+    }
+
+    public void Purge()
+    {
+        lock (_fillLock)
+        {
+            foreach (var session in _fills.Values) session.Abandon();
+            _fills.Clear();
+        }
+
+        _stampChecks.Clear();
+        _ram?.Clear();
+        _ssd.Purge();
+        _chunks.Purge();
+        _log.Info("缓存已清空");
+    }
+
+    public CacheStatsSnapshot Snapshot() =>
+        _stats.Snapshot(_ssd.TotalBytes, _ssd.Count, _ram?.TotalBytes ?? 0, _ram?.Count ?? 0,
+            _chunks.TotalBytes, _chunks.ChunkCount);
+
+    private void MaybePromote(CacheEntry entry)
+    {
+        if (_ram == null || !_options.RamCacheEnabled) return;
+        if (entry.Length <= 0 || entry.Length > _options.RamMaxFileSizeBytes) return;
+        if (entry.Hits < 2) return;
+        if (_ram.Contains(entry.VirtualPath)) return;
+
+        lock (_promoteLock)
+        {
+            if (!_promoting.Add(entry.VirtualPath)) return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var bytes = File.ReadAllBytes(entry.BlobPath);
+                if (bytes.Length == entry.Length)
+                {
+                    _ram.Put(entry.VirtualPath, entry.Stamp, bytes);
+                    _log.Debug($"已提升到 RAM 缓存：{entry.VirtualPath}（{CacheStatsSnapshot.FormatSize(bytes.Length)}）");
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Debug($"RAM 提升失败 {entry.VirtualPath}：{ex.Message}");
+            }
+            finally
+            {
+                lock (_promoteLock) _promoting.Remove(entry.VirtualPath);
+            }
+        });
+    }
+
+    private void Maintenance()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        try
+        {
+            _ssd.FlushDirty();
+            EnforceCapacity();
+            var snapshot = Snapshot();
+            snapshot.Save(Path.Combine(_options.CacheDirectory, "stats.json"));
+            OnStats?.Invoke(snapshot);
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"统计刷新失败：{ex.Message}");
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+        try { _timer.Dispose(); } catch { /* ignore */ }
+
+        lock (_fillLock)
+        {
+            foreach (var session in _fills.Values) session.Abandon();
+            _fills.Clear();
+        }
+
+        try { _ssd.FlushDirty(); } catch { /* ignore */ }
+        try { Snapshot().Save(Path.Combine(_options.CacheDirectory, "stats.json")); } catch { /* ignore */ }
+        try { _chunks.Dispose(); } catch { /* ignore */ }
+    }
+}

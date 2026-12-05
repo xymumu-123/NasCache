@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Platforms>AnyCPU;x64</Platforms>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>nascache-ui</AssemblyName>
+    <RootNamespace>NasCache.Gui</RootNamespace>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\NasCache.App\NasCache.App.csproj" />
+    <ProjectReference Include="..\NasCache.Core\NasCache.Core.csproj" />
+  </ItemGroup>
+
+  <!-- Dokan 安装目录不在 PATH，构建时把运行库一起带上 -->
+  <ItemGroup Condition="Exists('C:\Program Files\Dokan\Dokan Library-2.3.1\dokan2.dll')">
+    <None Include="C:\Program Files\Dokan\Dokan Library-2.3.1\dokan2.dll"
+          Link="dokan2.dll"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="CopyDokanNativeToPublish" AfterTargets="Publish"
+          Condition="Exists('C:\Program Files\Dokan\Dokan Library-2.3.1\dokan2.dll')">
+    <Copy SourceFiles="C:\Program Files\Dokan\Dokan Library-2.3.1\dokan2.dll"
+          DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>
