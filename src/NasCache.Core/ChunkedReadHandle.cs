@@ -4,8 +4,8 @@ using Microsoft.Win32.SafeHandles;
 namespace NasCache.Core;
 
 /// <summary>
-/// 大文件读句柄：顺序读直接透传后端；只有被反复随机访问的块才落入块缓存。
-/// 这样既不会把整个归档包拉进缓存，又能让真实的随机读逐步变成本地读。
+/// 大文件读句柄：顺序读直接透传后端；只有被反复随机访问的块才落入块缓存，
+/// 其中在 SSD 上被反复命中的块会进一步提升到 RAM，读取顺序为 RAM → SSD → 后端。
 /// </summary>
 public sealed class ChunkedReadHandle : ICachedReadHandle
 {
@@ -63,7 +63,12 @@ public sealed class ChunkedReadHandle : ICachedReadHandle
 
             var (sequential, repeated) = NoteAccess(index, position, position + piece);
 
-            if (_store.TryRead(_virtualPath, index, destination, inChunk))
+            var hit = _store.TryRead(_virtualPath, index, destination, inChunk);
+            if (hit == ChunkReadResult.Ram)
+            {
+                _stats.RecordRead(piece, CacheTier.Ram);
+            }
+            else if (hit == ChunkReadResult.Ssd)
             {
                 _stats.RecordRead(piece, CacheTier.Ssd);
             }

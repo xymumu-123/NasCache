@@ -84,8 +84,12 @@ public sealed class CacheStats
         if (bytes > 0) Interlocked.Add(ref _evictedBytes, bytes);
     }
 
-    public CacheStatsSnapshot Snapshot(long cachedBytes, int cachedFiles, long ramBytes, int ramFiles,
-        long chunkBytes, int chunkCount)
+    public CacheStatsSnapshot Snapshot(
+        long cachedBytes, int cachedFiles,
+        long chunkBytes, int chunkCount,
+        long ramBytes,
+        (long Bytes, int Count) ramFiles,
+        (long Bytes, int Count) ramChunks)
     {
         var readOps = ReadOps;
         var cacheOps = RamOps + SsdOps;
@@ -118,7 +122,10 @@ public sealed class CacheStats
             ChunkCachedBytes = chunkBytes,
             ChunkCachedChunks = chunkCount,
             RamCachedBytes = ramBytes,
-            RamCachedFiles = ramFiles,
+            RamCachedFiles = ramFiles.Count,
+            RamFileBytes = ramFiles.Bytes,
+            RamChunkBytes = ramChunks.Bytes,
+            RamChunkChunks = ramChunks.Count,
         };
     }
 }
@@ -153,6 +160,9 @@ public sealed class CacheStatsSnapshot
     public int ChunkCachedChunks { get; set; }
     public long RamCachedBytes { get; set; }
     public int RamCachedFiles { get; set; }
+    public long RamFileBytes { get; set; }
+    public long RamChunkBytes { get; set; }
+    public int RamChunkChunks { get; set; }
 
     public void Save(string path)
     {
@@ -179,7 +189,7 @@ public sealed class CacheStatsSnapshot
     public string ToConsoleLine() =>
         $"命中率 {HitRate:P1}（打开 {OpenHitRate:P1}）| 读 {FormatSize(ReadBytes)} | SMB 流量 {FormatSize(NetworkReadBytes)} | " +
         $"SSD 缓存 {FormatSize(CachedBytes)}/{CachedFiles} 个文件 | 块缓存 {FormatSize(ChunkCachedBytes)}/{ChunkCachedChunks} 块 | " +
-        $"RAM {FormatSize(RamCachedBytes)}/{RamCachedFiles} 个 | 淘汰 {Evictions}";
+        $"RAM {FormatSize(RamCachedBytes)}（整文件 {FormatSize(RamFileBytes)}/{RamCachedFiles}，热块 {FormatSize(RamChunkBytes)}/{RamChunkChunks}） | 淘汰 {Evictions}";
 
     public static string FormatSize(double bytes)
     {

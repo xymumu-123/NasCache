@@ -327,13 +327,163 @@ public sealed class CacheEngineTests : IDisposable
     public void RamCacheStore_EvictsLruEntries()
     {
         var store = new RamCacheStore(1024);
-        store.Put("a", new FileStamp(600, 1), new byte[600]);
-        store.Put("b", new FileStamp(600, 1), new byte[600]);
+        store.Put(RamCacheStore.FileKey("\\a"), "\\a", new FileStamp(600, 1), new byte[600]);
+        store.Put(RamCacheStore.FileKey("\\b"), "\\b", new FileStamp(600, 1), new byte[600]);
 
-        Assert.False(store.TryGet("a", out _, out _));
-        Assert.True(store.TryGet("b", out var stamp, out var data));
+        Assert.False(store.TryGet(RamCacheStore.FileKey("\\a"), out _, out _));
+        Assert.True(store.TryGet(RamCacheStore.FileKey("\\b"), out var stamp, out var data));
         Assert.Equal(600, stamp.Length);
         Assert.Equal(600, data.Length);
         Assert.Equal(600, store.TotalBytes);
+    }
+
+    [Fact]
+    public void RamCacheStore_RemoveOwnerClearsFileAndChunkEntries()
+    {
+        var store = new RamCacheStore(64 * 1024);
+        store.Put(RamCacheStore.FileKey("\\a.dat"), "\\a.dat", new FileStamp(100, 1), new byte[100]);
+        store.Put(RamCacheStore.ChunkKey("\\a.dat", 256 * 1024, 0), "\\a.dat", default, new byte[200]);
+        store.Put(RamCacheStore.FileKey("\\b.dat"), "\\b.dat", new FileStamp(100, 1), new byte[100]);
+
+        store.RemoveOwner("\\a.dat");
+
+        Assert.False(store.Contains(RamCacheStore.FileKey("\\a.dat")));
+        Assert.False(store.Contains(RamCacheStore.ChunkKey("\\a.dat", 256 * 1024, 0)));
+        Assert.True(store.Contains(RamCacheStore.FileKey("\\b.dat")));
+        Assert.Equal(100, store.TotalBytes);
+    }
+
+    [Fact]
+    public void RamCacheStore_SharedLimitEvictsLeastRecentlyUsed()
+    {
+        var store = new RamCacheStore(1000);
+        store.Put(RamCacheStore.FileKey("\\small.dat"), "\\small.dat", new FileStamp(600, 1), new byte[600]);
+        store.Put(RamCacheStore.ChunkKey("\\big.rpf", 256 * 1024, 0), "\\big.rpf", default, new byte[600]);
+
+        // 整文件与热块共用一个上限，后写入的块把更早的条目挤出
+        Assert.False(store.Contains(RamCacheStore.FileKey("\\small.dat")));
+        Assert.True(store.Contains(RamCacheStore.ChunkKey("\\big.rpf", 256 * 1024, 0)));
+        Assert.Equal(600, store.TotalBytes);
+    }
+
+    [Fact]
+    public void HotChunk_IsPromotedToRamAndServedFromMemory()
+    {
+        var content = RandomBytes(4 * 1024 * 1024, 40);
+        var backendPath = WriteBackendFile("hot.rpf", content);
+        var options = CreateOptions(o =>
+        {
+            o.MaxCacheFileSizeMb = 1;
+            o.RamCacheEnabled = true;
+            o.RamCacheSizeMb = 64;
+            o.RamChunkPromoteHits = 3;
+        });
+
+        using var engine = CreateEngine(options, out var log);
+        using (log)
+        {
+            var buffer = new byte[4096];
+            using (var handle = engine.OpenRead("\\hot.rpf", backendPath))
+            {
+                ReadAt(handle, 0, buffer, content);
+                ReadAt(handle, 2 * 1024 * 1024, buffer, content);
+                ReadAt(handle, 0, buffer, content);
+            }
+            WaitFor(() => engine.CachedChunkCount == 1, "随机复读的块进入块缓存");
+
+            // 在 SSD 上再命中 3 次，达到提升阈值
+            for (var i = 0; i < 3; i++)
+            {
+                using var handle = engine.OpenRead("\\hot.rpf", backendPath);
+                ReadAt(handle, 1024, buffer, content);
+            }
+            WaitFor(() => engine.RamChunkCount == 1, "热块提升到 RAM");
+
+            var ramBefore = engine.Stats.RamBytes;
+            var ssdBefore = engine.Stats.SsdBytes;
+            using (var handle = engine.OpenRead("\\hot.rpf", backendPath))
+            {
+                ReadAt(handle, 1024, buffer, content);
+            }
+
+            Assert.Equal(ramBefore + buffer.Length, engine.Stats.RamBytes);
+            Assert.Equal(ssdBefore, engine.Stats.SsdBytes);
+        }
+    }
+
+    [Fact]
+    public void HotChunk_StaysOnSsdWhenPromotionDisabled()
+    {
+        var content = RandomBytes(4 * 1024 * 1024, 41);
+        var backendPath = WriteBackendFile("hot2.rpf", content);
+        var options = CreateOptions(o =>
+        {
+            o.MaxCacheFileSizeMb = 1;
+            o.RamCacheEnabled = true;
+            o.RamCacheSizeMb = 64;
+            o.RamChunkPromoteHits = 0;
+        });
+
+        using var engine = CreateEngine(options, out var log);
+        using (log)
+        {
+            var buffer = new byte[4096];
+            using (var handle = engine.OpenRead("\\hot2.rpf", backendPath))
+            {
+                ReadAt(handle, 0, buffer, content);
+                ReadAt(handle, 2 * 1024 * 1024, buffer, content);
+                ReadAt(handle, 0, buffer, content);
+            }
+            WaitFor(() => engine.CachedChunkCount == 1, "随机复读的块进入块缓存");
+
+            for (var i = 0; i < 5; i++)
+            {
+                using var handle = engine.OpenRead("\\hot2.rpf", backendPath);
+                ReadAt(handle, 1024, buffer, content);
+            }
+            Thread.Sleep(300);
+
+            Assert.Equal(0, engine.RamChunkBytes);
+            Assert.Equal(1, engine.CachedChunkCount);
+        }
+    }
+
+    [Fact]
+    public void Invalidate_RemovesPromotedChunksFromRam()
+    {
+        var content = RandomBytes(4 * 1024 * 1024, 42);
+        var backendPath = WriteBackendFile("hot3.rpf", content);
+        var options = CreateOptions(o =>
+        {
+            o.MaxCacheFileSizeMb = 1;
+            o.RamCacheEnabled = true;
+            o.RamCacheSizeMb = 64;
+            o.RamChunkPromoteHits = 3;
+        });
+
+        using var engine = CreateEngine(options, out var log);
+        using (log)
+        {
+            var buffer = new byte[4096];
+            using (var handle = engine.OpenRead("\\hot3.rpf", backendPath))
+            {
+                ReadAt(handle, 0, buffer, content);
+                ReadAt(handle, 2 * 1024 * 1024, buffer, content);
+                ReadAt(handle, 0, buffer, content);
+            }
+            WaitFor(() => engine.CachedChunkCount == 1, "随机复读的块进入块缓存");
+
+            for (var i = 0; i < 3; i++)
+            {
+                using var handle = engine.OpenRead("\\hot3.rpf", backendPath);
+                ReadAt(handle, 1024, buffer, content);
+            }
+            WaitFor(() => engine.RamChunkCount == 1, "热块提升到 RAM");
+
+            engine.Invalidate("\\hot3.rpf");
+
+            Assert.Equal(0, engine.RamChunkBytes);
+            Assert.Equal(0, engine.CachedChunkCount);
+        }
     }
 }
