@@ -8,7 +8,7 @@ namespace NasCache.App;
 internal static class Program
 {
     private const string ProductName = "NasCache";
-    private const string ProductVersion = "v0.2.1";
+    private const string ProductVersion = "v0.2.2";
     private const string DefaultConfigName = "nascache.json";
 
     private static readonly HashSet<string> Commands = new(StringComparer.OrdinalIgnoreCase)
@@ -91,7 +91,7 @@ internal static class Program
             {
                 log.Error($"后端路径不可访问：{options.BackendPath}");
                 Console.Error.WriteLine($"无法访问后端：{options.BackendPath}");
-                Console.Error.WriteLine("请确认 NAS 在线，并已建立 SMB 会话（例如先 net use 或直接访问共享）。");
+                Console.Error.WriteLine("请确认后端目录可访问；UNC 路径需确认网络共享已建立会话。");
                 return 2;
             }
 
@@ -182,7 +182,7 @@ internal static class Program
         Console.WriteLine($"统计时间：{snapshot.TimestampUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}");
         Console.WriteLine(snapshot.ToConsoleLine());
         Console.WriteLine($"读取：{snapshot.ReadOps} 次 / {CacheStatsSnapshot.FormatSize(snapshot.ReadBytes)} | " +
-                          $"SMB 读取 {snapshot.SmbReadOps} 次 / {CacheStatsSnapshot.FormatSize(snapshot.NetworkReadBytes)}");
+                          $"后端读取 {snapshot.SmbReadOps} 次 / {CacheStatsSnapshot.FormatSize(snapshot.NetworkReadBytes)}");
         Console.WriteLine($"写入：{snapshot.Writes} 次 / {CacheStatsSnapshot.FormatSize(snapshot.WriteBytes)} | " +
                           $"失效 {snapshot.Invalidations} | 淘汰 {snapshot.Evictions} / {CacheStatsSnapshot.FormatSize(snapshot.EvictedBytes)}");
         return 0;
@@ -247,7 +247,7 @@ internal static class Program
         return 0;
     }
 
-    /// <summary>对单个文件做顺序与随机读基准，用于验收「首次读 SMB / 再次读本地缓存」的效果。</summary>
+    /// <summary>对单个文件做顺序与随机读基准，用于验收「首次读后端 / 再次读本地缓存」的效果。</summary>
     private static int Bench(CliArgs cli)
     {
         var options = ResolveOptions(cli, out _);
@@ -304,7 +304,7 @@ internal static class Program
             var stats = engine.Stats;
             var tier = stats.RamOps > ramBefore ? "RAM"
                 : stats.SsdOps > ssdBefore ? "SSD"
-                : stats.SmbOps > smbBefore ? "SMB"
+                : stats.SmbOps > smbBefore ? "后端"
                 : "?";
             var seconds = Math.Max(stopwatch.Elapsed.TotalSeconds, 1e-6);
             Console.WriteLine($"顺序读取 第 {pass} 轮：{CacheStatsSnapshot.FormatSize(bytes)} / {stopwatch.ElapsedMilliseconds} ms = {bytes / 1024d / 1024d / seconds:0.0} MB/s（来源 {tier}）");
@@ -345,7 +345,7 @@ internal static class Program
     private static int PrintHelp()
     {
         Console.WriteLine($"""
-{ProductName} {ProductVersion} - SMB 游戏文件透明缓存虚拟盘
+{ProductName} {ProductVersion} - 慢速目录缓存加速虚拟盘
 
 用法:
   nascache mount   [选项]           挂载虚拟盘（默认命令，常驻运行）
@@ -378,6 +378,7 @@ internal static class Program
 
 示例:
   nascache mount --mount=X: --backend=\\NAS\Games --cache=D:\NasCache --ssd-gb=300
+  nascache mount --mount=X: --backend=E:\Games --cache=D:\NasCache --ssd-gb=300
   nascache warm \SteamLibrary\steamapps\common\SomeGame --cache=D:\NasCache
 """);
         return 0;

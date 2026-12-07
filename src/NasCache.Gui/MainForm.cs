@@ -26,7 +26,8 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _numSsdGb = new();
     private readonly NumericUpDown _numRamMb = new();
     private readonly NumericUpDown _numMaxFileMb = new();
-    private readonly ToggleSwitch _readOnlyToggle = new();
+    private readonly RadioButton _rdoReadWrite = new();
+    private readonly RadioButton _rdoReadOnly = new();
     private readonly CheckBox _chkMinimizeTray = new();
     private readonly CheckBox _chkAutoStart = new();
     private readonly Label _lblRatioHint = new();
@@ -84,7 +85,7 @@ public sealed class MainForm : Form
 
     private void BuildUi()
     {
-        Text = "NasCache - SMB 游戏缓存加速";
+        Text = "NasCache - 慢速目录缓存加速";
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(980, 940);
         MinimumSize = new Size(900, 860);
@@ -158,10 +159,12 @@ public sealed class MainForm : Form
         _numMaxFileMb.Increment = 16;
         _numMaxFileMb.Value = 64;
 
-        _readOnlyToggle.LeftText = "读写";
-        _readOnlyToggle.RightText = "只读";
-        _readOnlyToggle.Width = 132;
-        _readOnlyToggle.Height = 30;
+        _rdoReadWrite.Text = "读写";
+        _rdoReadWrite.AutoSize = true;
+        _rdoReadWrite.Checked = true;
+
+        _rdoReadOnly.Text = "只读";
+        _rdoReadOnly.AutoSize = true;
 
         _chkMinimizeTray.Text = "关闭窗口时最小化到托盘";
         _chkMinimizeTray.AutoSize = true;
@@ -170,7 +173,7 @@ public sealed class MainForm : Form
         _chkAutoStart.AutoSize = true;
 
         settingsRows.Controls.Add(NewRow(
-            NewLabel("目标网络盘："),
+            NewLabel("后端目录："),
             _cboSource,
             btnRefresh,
             btnBrowseSource,
@@ -179,7 +182,7 @@ public sealed class MainForm : Form
         settingsRows.Controls.Add(NewRow(
             NewLabel("挂载盘符："),
             _cboMount,
-            NewLabel("（游戏通过该盘符访问才走缓存）", Color.Gray)), 0, 1);
+            NewLabel("（程序通过该盘符访问才走缓存）", Color.Gray)), 0, 1);
 
         settingsRows.Controls.Add(NewRow(
             NewLabel("SSD 缓存目录："),
@@ -207,8 +210,9 @@ public sealed class MainForm : Form
 
         settingsRows.Controls.Add(NewRow(
             NewLabel("访问模式："),
-            _readOnlyToggle,
-            NewLabel("只读时拒绝写入 NAS", Color.Gray)), 0, 6);
+            _rdoReadWrite,
+            _rdoReadOnly,
+            NewLabel("只读时拒绝写入后端目录", Color.Gray)), 0, 6);
 
         settingsRows.Controls.Add(NewRow(
             NewLabel("单文件上限："),
@@ -405,7 +409,7 @@ public sealed class MainForm : Form
         btnOpenLog.Click += (_, _) => OpenLog();
         buttons.Controls.Add(btnOpenLog);
 
-        _btnWarm.Text = "预热游戏目录...";
+        _btnWarm.Text = "预热目录...";
         _btnWarm.Size = new Size(124, 32);
         _btnWarm.Click += (_, _) => WarmDirectory();
         buttons.Controls.Add(_btnWarm);
@@ -534,7 +538,8 @@ public sealed class MainForm : Form
         _rdoRamSsd.Checked = options.RamCacheEnabled;
         _rdoSsdOnly.Checked = !options.RamCacheEnabled;
         _numRamMb.Enabled = options.RamCacheEnabled;
-        _readOnlyToggle.Checked = options.ReadOnly;
+        _rdoReadWrite.Checked = !options.ReadOnly;
+        _rdoReadOnly.Checked = options.ReadOnly;
         _numMaxFileMb.Value = Clamp((decimal)options.MaxCacheFileSizeMb, _numMaxFileMb.Minimum, _numMaxFileMb.Maximum);
         UpdateRatioHint();
         _loading = false;
@@ -585,7 +590,7 @@ public sealed class MainForm : Form
         }
 
         if (!string.IsNullOrWhiteSpace(select) && !seen.Contains(select))
-            _cboSource.Items.Add($"未保存的映射 → {select}");
+            _cboSource.Items.Add($"未保存的路径 → {select}");
 
         if (!string.IsNullOrWhiteSpace(select)) _cboSource.Text = select;
         else if (_cboSource.Items.Count > 0) _cboSource.SelectedIndex = 0;
@@ -614,6 +619,9 @@ public sealed class MainForm : Form
         var arrow = text.IndexOf('→');
         if (arrow >= 0) text = text[(arrow + 1)..].Trim();
 
+        if (text.StartsWith(@"\\", StringComparison.Ordinal))
+            return text.TrimEnd('\\');
+
         if (Regex.IsMatch(text, @"^[A-Za-z]:\\?$"))
         {
             var drive = char.ToUpperInvariant(text[0]).ToString();
@@ -625,11 +633,29 @@ public sealed class MainForm : Form
             }
             catch
             {
-                // 忽略，按输入原样处理
+                // 忽略，按本地路径处理
             }
+
+            return Path.GetFullPath(drive + Path.DirectorySeparatorChar);
         }
 
-        return text.TrimEnd('\\');
+        try
+        {
+            if (Path.IsPathRooted(text))
+            {
+                var full = Path.GetFullPath(text);
+                var root = Path.GetPathRoot(full);
+                return string.Equals(full, root, StringComparison.OrdinalIgnoreCase)
+                    ? full
+                    : full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+        }
+        catch
+        {
+            // 无效路径交给后续校验提示用户
+        }
+
+        return text;
     }
 
     private CacheOptions? BuildOptions(out string? error)
@@ -638,17 +664,19 @@ public sealed class MainForm : Form
         var backend = ResolveBackendPath(_cboSource.Text);
         if (string.IsNullOrWhiteSpace(backend))
         {
-            error = "请选择或填写目标网络盘 / 共享路径。";
+            error = "请选择或填写后端目录（UNC 网络共享或本地 HDD 目录）。";
             return null;
         }
-        if (!backend.StartsWith(@"\\", StringComparison.Ordinal))
+        var isUnc = backend.StartsWith(@"\\", StringComparison.Ordinal);
+        var isLocalAbsolute = backend.Length >= 3 && backend[1] == ':' && Path.IsPathRooted(backend);
+        if (!isUnc && !isLocalAbsolute)
         {
-            error = "目标必须是网络共享（\\\\服务器\\共享）或已映射的网络盘。";
+            error = "后端目录必须是 UNC 网络共享（\\\\服务器\\共享）或本地绝对路径（例如 E:\\Games）。";
             return null;
         }
         if (!Directory.Exists(backend))
         {
-            error = $"无法访问目标：{backend}\r\n请确认 NAS 在线，并已用同一账号访问过该共享。";
+            error = $"无法访问后端目录：{backend}\r\n请确认目录存在；UNC 路径还需确认网络共享可访问。";
             return null;
         }
 
@@ -694,7 +722,7 @@ public sealed class MainForm : Form
         options.SsdCacheSizeGb = (double)_numSsdGb.Value;
         options.RamCacheEnabled = _rdoRamSsd.Checked;
         options.RamCacheSizeMb = _rdoRamSsd.Checked ? (int)_numRamMb.Value : 0;
-        options.ReadOnly = _readOnlyToggle.Checked;
+        options.ReadOnly = _rdoReadOnly.Checked;
         options.MaxCacheFileSizeMb = (double)_numMaxFileMb.Value;
         options.Normalize();
         return options;
@@ -777,7 +805,7 @@ public sealed class MainForm : Form
 
             var hint = ex is DllNotFoundException
                 ? "未找到 Dokan 驱动，请先安装 C:\\Program Files\\Dokan 下的驱动。"
-                : "请确认盘符未被占用、NAS 可访问，并查看日志。";
+                : "请确认盘符未被占用、后端目录可访问，并查看日志。";
             if (silent)
             {
                 AppendLog($"自动挂载失败：{ex.Message}（{hint}）");
@@ -826,7 +854,7 @@ public sealed class MainForm : Form
 
     private void PurgeCache()
     {
-        if (MessageBox.Show(this, "确定清空 SSD 缓存？游戏下次读取会重新从 NAS 拉取。", "清空缓存",
+        if (MessageBox.Show(this, "确定清空 SSD 缓存？下次读取会重新从后端目录拉取。", "清空缓存",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
 
         try
@@ -871,7 +899,7 @@ public sealed class MainForm : Form
             _lblStatus.Text = "状态：未挂载";
             _lblHit.Text = "命中率：-";
             _lblRead.Text = "读取量：-";
-            _lblNet.Text = "SMB 流量：-";
+            _lblNet.Text = "后端流量：-";
             _lblEvict.Text = "淘汰：-";
             _lblSsd.Text = "SSD 已用：-";
             _lblRam.Text = "RAM 已用：-";
@@ -889,7 +917,7 @@ public sealed class MainForm : Form
         _lblStatus.Text = $"状态：已挂载 {options.MountPoint}\\ → {options.BackendPath}";
         _lblHit.Text = $"命中率：{snapshot.HitRate:P1}";
         _lblRead.Text = $"读取量：{CacheStatsSnapshot.FormatSize(snapshot.ReadBytes)}";
-        _lblNet.Text = $"SMB 流量：{CacheStatsSnapshot.FormatSize(snapshot.NetworkReadBytes)}";
+        _lblNet.Text = $"后端流量：{CacheStatsSnapshot.FormatSize(snapshot.NetworkReadBytes)}";
         _lblEvict.Text = $"淘汰：{snapshot.Evictions} 个 / {CacheStatsSnapshot.FormatSize(snapshot.EvictedBytes)}";
         var totalSsdBytes = snapshot.CachedBytes + snapshot.ChunkCachedBytes;
         _lblSsd.Text = "SSD 已用：" + (options.SsdCacheSizeBytes == long.MaxValue
@@ -1028,16 +1056,16 @@ public sealed class MainForm : Form
     {
         using var dialog = new FolderBrowserDialog
         {
-            Description = "选择 NAS 上的共享目录（也可以直接在输入框填写 \\\\服务器\\共享）",
+            Description = "选择后端目录：可以是 UNC 网络共享，也可以是本地 HDD 目录",
             UseDescriptionForTitle = true,
             ShowNewFolderButton = false,
         };
         if (DialogResult.OK == dialog.ShowDialog(this) && !string.IsNullOrWhiteSpace(dialog.SelectedPath))
         {
             var path = dialog.SelectedPath.TrimEnd('\\');
-            if (!path.StartsWith(@"\\", StringComparison.Ordinal))
+            if (!Directory.Exists(path))
             {
-                MessageBox.Show(this, "请选择网络共享目录（\\\\服务器\\共享）。", "提示",
+                MessageBox.Show(this, "目录不存在或无法访问：" + path, "提示",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -1050,7 +1078,7 @@ public sealed class MainForm : Form
     {
         using var dialog = new FolderBrowserDialog
         {
-            Description = "选择本地 SSD 上的缓存目录（不要选网络盘）",
+            Description = "选择本地缓存目录（建议 SSD，不要选网络盘）",
             UseDescriptionForTitle = true,
             ShowNewFolderButton = true,
             SelectedPath = Directory.Exists(_txtCacheDir.Text) ? _txtCacheDir.Text : @"D:\NasCache",
@@ -1190,7 +1218,7 @@ public sealed class MainForm : Form
     {
         if (_engine == null || _activeOptions == null)
         {
-            MessageBox.Show(this, "请先挂载虚拟盘，然后再预热游戏目录。", "提示",
+            MessageBox.Show(this, "请先挂载虚拟盘，然后再预热目录。", "提示",
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
@@ -1205,7 +1233,7 @@ public sealed class MainForm : Form
 
         using var dialog = new FolderBrowserDialog
         {
-            Description = $"选择要预热的游戏目录（在 {_activeOptions.MountPoint}\\ 虚拟盘内选择）",
+            Description = $"选择要预热的目录（在 {_activeOptions.MountPoint}\\ 虚拟盘内选择）",
             UseDescriptionForTitle = true,
             ShowNewFolderButton = false,
             SelectedPath = initial,

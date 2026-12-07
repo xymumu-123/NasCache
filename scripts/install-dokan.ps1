@@ -3,8 +3,8 @@
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$installer = Join-Path $root '.tools\driver\DokanSetup-2.3.1.exe'
-$downloadUrl = 'https://github.com/dokan-dev/dokany/releases/download/v2.3.1/DokanSetup-2.3.1.exe'
+$installer = Join-Path $root '.tools\driver\DokanSetup-2.3.1.1000.exe'
+$downloadUrl = 'https://github.com/dokan-dev/dokany/releases/download/v2.3.1.1000/DokanSetup.exe'
 
 if (-not (Test-Path $installer)) {
     Write-Host "未找到本地安装包，正在从 GitHub 下载：$downloadUrl"

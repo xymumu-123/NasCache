@@ -10,7 +10,7 @@ using DokanAccess = DokanNet.FileAccess;
 namespace NasCache.App;
 
 /// <summary>
-/// 把 SMB 后端 + 本地缓存包装成一个普通盘符文件系统。
+/// 把慢速后端目录 + 本地缓存包装成一个普通盘符文件系统。
 /// 读路径：RAM → SSD → 边读边缓存；写路径：直写后端并让缓存失效。
 /// </summary>
 public sealed class DokanFileSystem : IDokanOperations

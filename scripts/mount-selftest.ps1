@@ -1,5 +1,5 @@
 ﻿# Mount self-test: run elevated (Dokan requires administrator)
-# Flow: mount X: -> read file twice through X: -> compare hashes / SMB traffic -> auto unmount
+# Flow: mount X: -> read file twice through X: -> compare hashes / backend traffic -> auto unmount
 # 用法示例：
 #   powershell -ExecutionPolicy Bypass -File scripts\mount-selftest.ps1 -Backend \\NAS\Games -VirtualFile \games\sample.bin
 
@@ -94,7 +94,7 @@ try {
     Start-Sleep -Seconds 12
     $s2 = Get-Stats
     $net1 = [math]::Round(([double]$s2.NetworkReadBytes - [double]$s1.NetworkReadBytes) / 1MB, 2)
-    Write-Result "SMB traffic on first read: $net1 MB; SSD cache: $([math]::Round($s2.CachedBytes / 1MB, 2)) MB / $($s2.CachedFiles) files"
+    Write-Result "Backend traffic on first read: $net1 MB; SSD cache: $([math]::Round($s2.CachedBytes / 1MB, 2)) MB / $($s2.CachedFiles) files"
 
     $r2 = Read-AndHash $target
     $mbps2 = [math]::Round($r2.Bytes / 1KB / [math]::Max($r2.Ms, 1), 0)
@@ -103,7 +103,7 @@ try {
     Start-Sleep -Seconds 12
     $s3 = Get-Stats
     $net2 = [math]::Round(([double]$s3.NetworkReadBytes - [double]$s2.NetworkReadBytes) / 1024, 1)
-    Write-Result "SMB traffic on second read: $net2 KB; hit rate: $([math]::Round($s3.HitRate * 100, 1))%; open hit rate: $([math]::Round($s3.OpenHitRate * 100, 1))%"
+    Write-Result "Backend traffic on second read: $net2 KB; hit rate: $([math]::Round($s3.HitRate * 100, 1))%; open hit rate: $([math]::Round($s3.OpenHitRate * 100, 1))%"
     Write-Result "Hashes equal: $($r1.Hash -eq $r2.Hash) ($($r1.Hash.Substring(0, 16))...)"
 
     if ($r1.Bytes -eq $r2.Bytes -and $r1.Bytes -gt 0) { Write-Result 'PASS: byte counts match' } else { Write-Result 'FAIL: byte counts differ' }

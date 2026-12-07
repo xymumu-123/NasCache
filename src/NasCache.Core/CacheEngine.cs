@@ -167,7 +167,10 @@ public sealed class CacheEngine : IDisposable
             var info = _chunks.Find(virtualPath);
             if (info is { } cached && (cached.Length != fresh.Length || cached.LastWriteUtcTicks != fresh.LastWriteUtcTicks))
             {
-                _chunks.Invalidate(virtualPath, "后端文件已变化");
+                // 必须完整清除该文件的本地数据：块缓存索引、SSD 块，以及已经提升进 RAM 的热块。
+                // fresh stamp 已在上面重新写入，因此这里不清 stamp check，避免丢掉刚取得的元数据。
+                _log.Debug($"后端文件已变化，重建块缓存：{virtualPath}");
+                InvalidateCachedData(virtualPath, "后端文件已变化");
                 info = null;
             }
 
@@ -286,10 +289,16 @@ public sealed class CacheEngine : IDisposable
     /// <summary>文件被写入、删除或重命名后让对应缓存立即失效。</summary>
     public void Invalidate(string virtualPath)
     {
-        _ram?.RemoveOwner(virtualPath);
+        InvalidateCachedData(virtualPath, "后端写入/删除/重命名");
         _stampChecks.TryRemove(virtualPath, out _);
-        _ssd.Remove(virtualPath, "后端写入/删除/重命名");
-        _chunks.Invalidate(virtualPath, "后端写入/删除/重命名");
+    }
+
+    /// <summary>清除某个文件的所有本地缓存数据，但保留调用方刚写入的新 stamp。</summary>
+    private void InvalidateCachedData(string virtualPath, string reason)
+    {
+        _ram?.RemoveOwner(virtualPath);
+        _ssd.Remove(virtualPath, reason);
+        _chunks.Invalidate(virtualPath, reason);
 
         lock (_fillLock)
         {

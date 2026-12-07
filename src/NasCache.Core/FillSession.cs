@@ -6,7 +6,7 @@ namespace NasCache.Core;
 /// <summary>
 /// 一次「缓存未命中 → 边读边缓存」的会话。
 /// 首次打开后在后台顺序预取整个文件，同时允许随机定位读取（按块等待/补齐），
-/// 全部块落盘后提交为 SSD 缓存对象。读取全程不阻塞在 SMB 网络等待之外。
+/// 全部块落盘后提交为 SSD 缓存对象。读取全程不阻塞在后端目录读取等待之外。
 /// </summary>
 public sealed class FillSession : ICachedReadHandle
 {

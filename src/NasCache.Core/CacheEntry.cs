@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 
 namespace NasCache.Core;
 
-/// <summary>文件版本指纹：大小 + 最后写入时间，用于判断 SMB 上的文件是否已变化。</summary>
+/// <summary>文件版本指纹：大小 + 最后写入时间，用于判断后端文件是否已变化。</summary>
 public readonly record struct FileStamp(long Length, long LastWriteUtcTicks)
 {
     public static FileStamp FromFileInfo(FileInfo info) =>
@@ -13,7 +13,7 @@ public readonly record struct FileStamp(long Length, long LastWriteUtcTicks)
     public override string ToString() => $"{Length}@{new DateTime(LastWriteUtcTicks, DateTimeKind.Utc):O}";
 }
 
-/// <summary>打开文件时顺带取得的元数据，避免 GetFileInformation 再次产生 SMB stat。</summary>
+/// <summary>打开文件时顺带取得的元数据，避免 GetFileInformation 再次产生后端 stat。</summary>
 public readonly record struct FileMetadata(
     long Length,
     FileAttributes Attributes,

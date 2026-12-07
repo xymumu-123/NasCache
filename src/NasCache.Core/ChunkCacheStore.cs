@@ -303,15 +303,20 @@ public sealed class ChunkCacheStore : IDisposable
         var key = RamCacheStore.ChunkKey(virtualPath, ChunkSize, index);
         if (_ram.Contains(key)) return;
 
+        FileSet? set;
         string path;
         int expected;
+        long expectedLength;
+        long expectedTicks;
         lock (_sync)
         {
-            if (!_sets.TryGetValue(virtualPath, out var set)) return;
+            if (!_sets.TryGetValue(virtualPath, out set)) return;
             if (!set.Chunks.TryGetValue(index, out var chunk)) return;
             if (!_promoting.Add(key)) return;
             path = Path.Combine(set.Directory, index + ".bin");
             expected = chunk.Length;
+            expectedLength = set.Length;
+            expectedTicks = set.LastWriteUtcTicks;
         }
 
         _ = Task.Run(() =>
@@ -319,11 +324,24 @@ public sealed class ChunkCacheStore : IDisposable
             try
             {
                 var bytes = File.ReadAllBytes(path);
-                if (bytes.Length == expected)
+                if (bytes.Length != expected) return;
+
+                // 提升是异步的：在此期间文件版本可能已被外部改写并整体失效。
+                // 重新确认集合与版本仍一致，避免把旧块重新塞回 RAM。
+                lock (_sync)
                 {
-                    _ram.Put(key, virtualPath, default, bytes);
-                    _log.Debug($"热块已提升到 RAM：{virtualPath} 块 {index}（{CacheStatsSnapshot.FormatSize(bytes.Length)}）");
+                    if (!_sets.TryGetValue(virtualPath, out var current) ||
+                        !ReferenceEquals(current, set) ||
+                        current.Length != expectedLength ||
+                        current.LastWriteUtcTicks != expectedTicks ||
+                        !current.Chunks.ContainsKey(index))
+                    {
+                        return;
+                    }
                 }
+
+                _ram.Put(key, virtualPath, default, bytes);
+                _log.Debug($"热块已提升到 RAM：{virtualPath} 块 {index}（{CacheStatsSnapshot.FormatSize(bytes.Length)}）");
             }
             catch (Exception ex)
             {

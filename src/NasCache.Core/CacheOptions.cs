@@ -3,13 +3,13 @@ using System.Text.Json.Serialization;
 
 namespace NasCache.Core;
 
-/// <summary>持久化配置。默认值对应「NAS 机械盘游戏库 + 本地 SSD 缓存」场景。</summary>
+/// <summary>持久化配置。默认值对应「SMB/NAS 或本地 HDD 等慢速后端 + 本地 SSD 缓存」场景。</summary>
 public sealed class CacheOptions
 {
     /// <summary>虚拟盘符，例如 X: 或 X:\。</summary>
     public string MountPoint { get; set; } = "X:";
 
-    /// <summary>原始数据来源，可以是 UNC 共享路径，也可以是本地目录（便于测试）。</summary>
+    /// <summary>原始数据来源，可以是 UNC 共享路径，也可以是本地 HDD/外接盘目录。</summary>
     public string BackendPath { get; set; } = @"\\NAS\Games";
 
     /// <summary>本地 SSD 缓存目录，必须位于本地磁盘。</summary>
@@ -50,7 +50,7 @@ public sealed class CacheOptions
     /// <summary>是否在打开文件时校验后端文件是否变化。</summary>
     public bool ValidateOnOpen { get; set; } = true;
 
-    /// <summary>校验结果复用秒数，降低启动期大量 stat 造成的 SMB 元数据开销。</summary>
+    /// <summary>校验结果复用秒数，降低启动期大量 stat 造成的后端元数据开销。</summary>
     public int ValidateTtlSeconds { get; set; } = 60;
 
     /// <summary>后端暂时不可达时，是否允许继续使用已有缓存。</summary>
@@ -115,7 +115,7 @@ public sealed class CacheOptions
     public void Normalize()
     {
         MountPoint = NormalizeMountPoint(MountPoint);
-        BackendPath = (BackendPath ?? string.Empty).TrimEnd('\\', '/');
+        BackendPath = NormalizeBackendPath(BackendPath);
         if (string.IsNullOrWhiteSpace(CacheDirectory)) CacheDirectory = Path.Combine(Path.GetTempPath(), "NasCache");
         CacheDirectory = Path.GetFullPath(CacheDirectory);
         if (SsdCacheSizeGb < 0) SsdCacheSizeGb = 0;
@@ -134,5 +134,27 @@ public sealed class CacheOptions
         if (mp.Length == 1) mp += ":";
         mp = mp.TrimEnd('\\', '/');
         return mp.Length >= 2 ? char.ToUpperInvariant(mp[0]) + mp[1..] : "X:";
+    }
+
+    public static string NormalizeBackendPath(string? backendPath)
+    {
+        var text = (backendPath ?? string.Empty).Trim();
+        if (text.Length == 0) return string.Empty;
+
+        if (text.StartsWith(@"\\", StringComparison.Ordinal))
+            return text.TrimEnd('\\', '/');
+
+        try
+        {
+            var full = Path.GetFullPath(text);
+            var root = Path.GetPathRoot(full);
+            return string.Equals(full, root, StringComparison.OrdinalIgnoreCase)
+                ? full
+                : full.TrimEnd('\\', '/');
+        }
+        catch
+        {
+            return text.TrimEnd('\\', '/');
+        }
     }
 }

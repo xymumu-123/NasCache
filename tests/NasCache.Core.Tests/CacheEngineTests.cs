@@ -486,4 +486,54 @@ public sealed class CacheEngineTests : IDisposable
             Assert.Equal(0, engine.CachedChunkCount);
         }
     }
+
+    [Fact]
+    public void BackendChange_DropsPromotedChunksFromRam()
+    {
+        var content = RandomBytes(4 * 1024 * 1024, 43);
+        var backendPath = WriteBackendFile("hot4.rpf", content);
+        var options = CreateOptions(o =>
+        {
+            o.MaxCacheFileSizeMb = 1;
+            o.RamCacheEnabled = true;
+            o.RamCacheSizeMb = 64;
+            o.RamChunkPromoteHits = 3;
+        });
+
+        using var engine = CreateEngine(options, out var log);
+        using (log)
+        {
+            var buffer = new byte[4096];
+            using (var handle = engine.OpenRead("\\hot4.rpf", backendPath))
+            {
+                ReadAt(handle, 0, buffer, content);
+                ReadAt(handle, 2 * 1024 * 1024, buffer, content);
+                ReadAt(handle, 0, buffer, content);
+            }
+            WaitFor(() => engine.CachedChunkCount == 1, "随机复读的块进入块缓存");
+
+            for (var i = 0; i < 3; i++)
+            {
+                using var handle = engine.OpenRead("\\hot4.rpf", backendPath);
+                ReadAt(handle, 1024, buffer, content);
+            }
+            WaitFor(() => engine.RamChunkCount == 1, "热块提升到 RAM");
+
+            var changed = (byte[])content.Clone();
+            changed[1024] ^= 0xFF;
+            changed[1025] ^= 0xFF;
+            File.WriteAllBytes(backendPath, changed);
+            File.SetLastWriteTimeUtc(backendPath, File.GetLastWriteTimeUtc(backendPath).AddMinutes(1));
+
+            using (var handle = engine.OpenRead("\\hot4.rpf", backendPath))
+            {
+                Assert.IsType<ChunkedReadHandle>(handle);
+                Assert.Equal(0, engine.RamChunkBytes);
+                ReadAt(handle, 1024, buffer, changed);
+            }
+
+            Assert.Equal(0, engine.RamChunkBytes);
+            Assert.Equal(0, engine.RamChunkCount);
+        }
+    }
 }

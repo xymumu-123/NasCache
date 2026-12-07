@@ -55,7 +55,7 @@ public sealed class CacheStats
         if (tier == CacheTier.Smb) Interlocked.Increment(ref _smbReadOps);
     }
 
-    /// <summary>真正经过网络的字节数（含预取读到的数据）。</summary>
+    /// <summary>真正从后端读取的字节数（含预取读到的数据）。</summary>
     public void RecordSmbRead(long bytes)
     {
         if (bytes <= 0) return;
@@ -187,7 +187,7 @@ public sealed class CacheStatsSnapshot
     }
 
     public string ToConsoleLine() =>
-        $"命中率 {HitRate:P1}（打开 {OpenHitRate:P1}）| 读 {FormatSize(ReadBytes)} | SMB 流量 {FormatSize(NetworkReadBytes)} | " +
+        $"命中率 {HitRate:P1}（打开 {OpenHitRate:P1}）| 读 {FormatSize(ReadBytes)} | 后端流量 {FormatSize(NetworkReadBytes)} | " +
         $"SSD 缓存 {FormatSize(CachedBytes)}/{CachedFiles} 个文件 | 块缓存 {FormatSize(ChunkCachedBytes)}/{ChunkCachedChunks} 块 | " +
         $"RAM {FormatSize(RamCachedBytes)}（整文件 {FormatSize(RamFileBytes)}/{RamCachedFiles}，热块 {FormatSize(RamChunkBytes)}/{RamChunkChunks}） | 淘汰 {Evictions}";
 

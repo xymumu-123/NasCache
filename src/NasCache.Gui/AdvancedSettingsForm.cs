@@ -106,7 +106,7 @@ internal sealed class AdvancedSettingsForm : Form
         AddRow(grid, "热块提升阈值：", WithUnit(_numPromoteHits, "次"), "0 表示不提升到 RAM。");
 
         ConfigureNumeric(_numBackendConcurrency, 1, 32, 1, 112);
-        AddRow(grid, "后端并发回源：", _numBackendConcurrency, "越大从 NAS 回源越快，但网络压力也越高。");
+        AddRow(grid, "后端并发回源：", _numBackendConcurrency, "越大从后端目录回源越快，但后端压力也越高。");
 
         page.Controls.Add(grid);
         return page;
@@ -124,7 +124,7 @@ internal sealed class AdvancedSettingsForm : Form
         ConfigureNumeric(_numValidateTtl, 0, 86400, 10, 112);
         AddRow(grid, "校验 TTL：", WithUnit(_numValidateTtl, "秒"), "0 表示每次都校验。");
 
-        _chkServeStale.Text = "NAS 暂时不可达时继续使用已有缓存";
+        _chkServeStale.Text = "后端目录暂时不可达时继续使用已有缓存";
         _chkServeStale.AutoSize = true;
         AddRow(grid, "离线读取：", _chkServeStale);
 
