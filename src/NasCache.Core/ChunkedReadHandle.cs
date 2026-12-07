@@ -1,0 +1,164 @@
+using System.Buffers;
+using Microsoft.Win32.SafeHandles;
+
+namespace NasCache.Core;
+
+/// <summary>
+/// 大文件读句柄：顺序读直接透传后端；只有被反复随机访问的块才落入块缓存。
+/// 这样既不会把整个归档包拉进缓存，又能让真实的随机读逐步变成本地读。
+/// </summary>
+public sealed class ChunkedReadHandle : ICachedReadHandle
+{
+    private readonly string _virtualPath;
+    private readonly string _backendPath;
+    private readonly FileStamp _stamp;
+    private readonly CacheStats _stats;
+    private readonly Log _log;
+    private readonly ChunkCacheStore _store;
+    private readonly int _chunkSize;
+    private readonly object _gate = new();
+
+    private SafeFileHandle? _backend;
+    private long _lastEnd = -1;
+    private int _disposed;
+
+    public ChunkedReadHandle(
+        string virtualPath,
+        string backendPath,
+        FileStamp stamp,
+        CacheOptions options,
+        CacheStats stats,
+        Log log,
+        ChunkCacheStore store)
+    {
+        _virtualPath = virtualPath;
+        _backendPath = backendPath;
+        _stamp = stamp;
+        _stats = stats;
+        _log = log;
+        _store = store;
+        _chunkSize = options.BlockSizeBytes;
+    }
+
+    public long Length => _stamp.Length;
+
+    public FileStamp Stamp => _stamp;
+
+    public int Read(long offset, Span<byte> buffer)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || offset < 0 || buffer.Length == 0) return 0;
+
+        var remaining = Length - offset;
+        if (remaining <= 0) return 0;
+        var want = (int)Math.Min(buffer.Length, remaining);
+
+        var done = 0;
+        while (done < want)
+        {
+            var position = offset + done;
+            var index = (int)(position / _chunkSize);
+            var inChunk = (int)(position % _chunkSize);
+            var piece = Math.Min(want - done, _chunkSize - inChunk);
+            var destination = buffer.Slice(done, piece);
+
+            var (sequential, repeated) = NoteAccess(index, position, position + piece);
+
+            if (_store.TryRead(_virtualPath, index, destination, inChunk))
+            {
+                _stats.RecordRead(piece, CacheTier.Ssd);
+            }
+            else if (!sequential && repeated && FetchAndCache(index, destination, inChunk))
+            {
+                _stats.RecordRead(piece, CacheTier.Bypass);
+            }
+            else
+            {
+                ReadBackend(position, destination);
+                _stats.RecordRead(piece, CacheTier.Bypass);
+            }
+
+            done += piece;
+        }
+
+        return done;
+    }
+
+    /// <summary>记录访问顺序：紧接上一次读取末尾的算顺序读，不参与缓存准入。</summary>
+    private (bool Sequential, bool Repeated) NoteAccess(int index, long position, long end)
+    {
+        bool sequential;
+        lock (_gate)
+        {
+            sequential = _lastEnd == position;
+            _lastEnd = end;
+        }
+
+        // 非顺序访问且这块以前也被非顺序访问过，说明存在真实的随机复用
+        return (sequential, !sequential && _store.MarkTouched(_virtualPath, index));
+    }
+
+    /// <summary>把整块读入并交给块缓存，同时用其中对应片段应答本次读取。</summary>
+    private bool FetchAndCache(int index, Span<byte> destination, int inChunk)
+    {
+        var chunkLength = (int)Math.Min(_chunkSize, Length - (long)index * _chunkSize);
+        var buffer = ArrayPool<byte>.Shared.Rent(chunkLength);
+        try
+        {
+            var read = ReadBackend((long)index * _chunkSize, buffer.AsSpan(0, chunkLength));
+            if (read < chunkLength) return false;
+
+            buffer.AsSpan(inChunk, destination.Length).CopyTo(destination);
+            _store.Put(_virtualPath, _stamp, index, buffer.AsSpan(0, chunkLength));
+            return true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private int ReadBackend(long offset, Span<byte> destination)
+    {
+        var total = 0;
+        try
+        {
+            var handle = Backend;
+            while (total < destination.Length)
+            {
+                var read = RandomAccess.Read(handle, destination[total..], offset + total);
+                if (read <= 0) break;
+                total += read;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.Warn($"大文件直读失败 {_virtualPath}：{ex.Message}");
+        }
+
+        if (total < destination.Length) destination[total..].Clear();
+        _stats.RecordSmbRead(total);
+        return total;
+    }
+
+    private SafeFileHandle Backend
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _backend ??= File.OpenHandle(_backendPath, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        lock (_gate)
+        {
+            try { _backend?.Dispose(); } catch { /* ignore */ }
+            _backend = null;
+        }
+    }
+}
