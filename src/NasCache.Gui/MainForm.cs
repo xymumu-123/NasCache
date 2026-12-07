@@ -26,8 +26,7 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _numSsdGb = new();
     private readonly NumericUpDown _numRamMb = new();
     private readonly NumericUpDown _numMaxFileMb = new();
-    private readonly CheckBox _chkPrefetch = new();
-    private readonly CheckBox _chkReadOnly = new();
+    private readonly ToggleSwitch _readOnlyToggle = new();
     private readonly CheckBox _chkMinimizeTray = new();
     private readonly CheckBox _chkAutoStart = new();
     private readonly Label _lblRatioHint = new();
@@ -57,6 +56,7 @@ public sealed class MainForm : Form
     private DokanInstance? _instance;
     private DokanFileSystem? _fileSystem;
     private CacheOptions? _activeOptions;
+    private CacheOptions _options = new();
     private CancellationTokenSource? _warmCts;
     private UiPrefs _prefs = new();
     private readonly bool _autoStart;
@@ -107,11 +107,11 @@ public sealed class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 9,
+            RowCount = 10,
             Margin = Padding.Empty,
         };
         settingsRows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        for (var i = 0; i < 9; i++) settingsRows.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (var i = 0; i < 10; i++) settingsRows.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _cboSource.DropDownStyle = ComboBoxStyle.DropDown;
         _cboSource.Width = 360;
@@ -129,6 +129,9 @@ public sealed class MainForm : Form
 
         var btnBrowseCache = new Button { Text = "选择...", Size = new Size(64, 27) };
         btnBrowseCache.Click += (_, _) => BrowseCacheDirectory();
+
+        var btnAdvanced = new Button { Text = "高级设置...", Size = new Size(96, 27) };
+        btnAdvanced.Click += (_, _) => OpenAdvancedSettings();
 
         _rdoSsdOnly.Text = "只用 SSD（二级）";
         _rdoSsdOnly.AutoSize = true;
@@ -155,12 +158,10 @@ public sealed class MainForm : Form
         _numMaxFileMb.Increment = 16;
         _numMaxFileMb.Value = 64;
 
-        _chkPrefetch.Text = "打开后后台预取整个文件（推荐）";
-        _chkPrefetch.AutoSize = true;
-        _chkPrefetch.Checked = true;
-
-        _chkReadOnly.Text = "只读模式";
-        _chkReadOnly.AutoSize = true;
+        _readOnlyToggle.LeftText = "读写";
+        _readOnlyToggle.RightText = "只读";
+        _readOnlyToggle.Width = 132;
+        _readOnlyToggle.Height = 30;
 
         _chkMinimizeTray.Text = "关闭窗口时最小化到托盘";
         _chkMinimizeTray.AutoSize = true;
@@ -205,19 +206,23 @@ public sealed class MainForm : Form
         settingsRows.Controls.Add(NewRow(_lblRatioHint), 0, 5);
 
         settingsRows.Controls.Add(NewRow(
-            NewLabel("缓存选项："),
-            _chkPrefetch,
-            _chkReadOnly), 0, 6);
+            NewLabel("访问模式："),
+            _readOnlyToggle,
+            NewLabel("只读时拒绝写入 NAS", Color.Gray)), 0, 6);
 
         settingsRows.Controls.Add(NewRow(
             NewLabel("单文件上限："),
             _numMaxFileMb,
-            NewLabel("MB（0 = 不限，超过直读 NAS 不缓存）", Color.Gray)), 0, 7);
+            NewLabel("MB（0 = 不限，超过改走大文件块缓存）", Color.Gray)), 0, 7);
 
         settingsRows.Controls.Add(NewRow(
             NewLabel("程序选项："),
             _chkMinimizeTray,
             _chkAutoStart), 0, 8);
+
+        settingsRows.Controls.Add(NewRow(
+            NewLabel("高级配置："),
+            btnAdvanced), 0, 9);
 
         settings.Controls.Add(settingsRows);
 
@@ -489,28 +494,16 @@ public sealed class MainForm : Form
     private void LoadSettings()
     {
         _loading = true;
-        CacheOptions options;
         try
         {
-            options = File.Exists(ConfigPath) ? CacheOptions.Load(ConfigPath) : new CacheOptions();
+            _options = File.Exists(ConfigPath) ? CacheOptions.Load(ConfigPath) : new CacheOptions();
         }
         catch
         {
-            options = new CacheOptions();
+            _options = new CacheOptions();
         }
 
-        RefreshSources(options.BackendPath);
-        FillMountLetters(options.MountPoint);
-        _txtCacheDir.Text = options.CacheDirectory;
-        _numSsdGb.Value = Clamp((decimal)options.SsdCacheSizeGb, _numSsdGb.Minimum, _numSsdGb.Maximum);
-        _numRamMb.Value = Clamp(options.RamCacheSizeMb, (int)_numRamMb.Minimum, (int)_numRamMb.Maximum);
-        _rdoRamSsd.Checked = options.RamCacheEnabled;
-        _rdoSsdOnly.Checked = !options.RamCacheEnabled;
-        _numRamMb.Enabled = options.RamCacheEnabled;
-        UpdateRatioHint();
-        _chkPrefetch.Checked = options.PrefetchOnOpen;
-        _chkReadOnly.Checked = options.ReadOnly;
-        _numMaxFileMb.Value = Clamp((decimal)options.MaxCacheFileSizeMb, _numMaxFileMb.Minimum, _numMaxFileMb.Maximum);
+        ApplyOptionsToBaseControls(_options);
 
         _chkMinimizeTray.Checked = _prefs.MinimizeToTray;
         _chkAutoStart.Checked = IsAutoStartEnabled();
@@ -528,6 +521,40 @@ public sealed class MainForm : Form
         {
             AppendLog($"保存配置失败：{ex.Message}");
         }
+    }
+
+    private void ApplyOptionsToBaseControls(CacheOptions options)
+    {
+        _loading = true;
+        RefreshSources(options.BackendPath);
+        FillMountLetters(options.MountPoint);
+        _txtCacheDir.Text = options.CacheDirectory;
+        _numSsdGb.Value = Clamp((decimal)options.SsdCacheSizeGb, _numSsdGb.Minimum, _numSsdGb.Maximum);
+        _numRamMb.Value = Clamp(options.RamCacheSizeMb, (int)_numRamMb.Minimum, (int)_numRamMb.Maximum);
+        _rdoRamSsd.Checked = options.RamCacheEnabled;
+        _rdoSsdOnly.Checked = !options.RamCacheEnabled;
+        _numRamMb.Enabled = options.RamCacheEnabled;
+        _readOnlyToggle.Checked = options.ReadOnly;
+        _numMaxFileMb.Value = Clamp((decimal)options.MaxCacheFileSizeMb, _numMaxFileMb.Minimum, _numMaxFileMb.Maximum);
+        UpdateRatioHint();
+        _loading = false;
+    }
+
+    private void OpenAdvancedSettings()
+    {
+        using var form = new AdvancedSettingsForm(_options, ConfigPath);
+        if (form.ShowDialog(this) != DialogResult.OK) return;
+
+        _options = form.Options;
+        ApplyOptionsToBaseControls(_options);
+        SaveSettings(_options);
+        AppendLog("高级设置已保存，重新挂载后生效。");
+    }
+
+    private static CacheOptions Clone(CacheOptions source)
+    {
+        var json = JsonSerializer.Serialize(source, CacheOptions.JsonOptions);
+        return JsonSerializer.Deserialize<CacheOptions>(json, CacheOptions.JsonOptions) ?? new CacheOptions();
     }
 
     private static decimal Clamp(decimal value, decimal min, decimal max) =>
@@ -660,19 +687,15 @@ public sealed class MainForm : Form
             return null;
         }
 
-        var options = new CacheOptions
-        {
-            MountPoint = mount,
-            BackendPath = backend,
-            CacheDirectory = cacheDir,
-            SsdCacheSizeGb = (double)_numSsdGb.Value,
-            RamCacheEnabled = _rdoRamSsd.Checked,
-            RamCacheSizeMb = _rdoRamSsd.Checked ? (int)_numRamMb.Value : 0,
-            PrefetchOnOpen = _chkPrefetch.Checked,
-            ReadOnly = _chkReadOnly.Checked,
-            MaxCacheFileSizeMb = (double)_numMaxFileMb.Value,
-            StatsIntervalSeconds = 5,
-        };
+        var options = Clone(_options);
+        options.MountPoint = mount;
+        options.BackendPath = backend;
+        options.CacheDirectory = cacheDir;
+        options.SsdCacheSizeGb = (double)_numSsdGb.Value;
+        options.RamCacheEnabled = _rdoRamSsd.Checked;
+        options.RamCacheSizeMb = _rdoRamSsd.Checked ? (int)_numRamMb.Value : 0;
+        options.ReadOnly = _readOnlyToggle.Checked;
+        options.MaxCacheFileSizeMb = (double)_numMaxFileMb.Value;
         options.Normalize();
         return options;
     }
@@ -732,6 +755,7 @@ public sealed class MainForm : Form
             _instance = instance;
             _fileSystem = fileSystem;
             _activeOptions = options;
+            _options = Clone(options);
             _hitHistory.Clear();
 
             SaveSettings(options);

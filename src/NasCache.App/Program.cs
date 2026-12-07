@@ -8,7 +8,7 @@ namespace NasCache.App;
 internal static class Program
 {
     private const string ProductName = "NasCache";
-    private const string ProductVersion = "v0.2.0";
+    private const string ProductVersion = "v0.2.1";
     private const string DefaultConfigName = "nascache.json";
 
     private static readonly HashSet<string> Commands = new(StringComparer.OrdinalIgnoreCase)
