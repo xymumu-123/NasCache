@@ -22,8 +22,12 @@ public sealed class CacheOptions
 
     public int RamCacheSizeMb { get; set; } = 1024;
 
-    /// <summary>允许进入 RAM 缓存的最大单文件尺寸。超过则只进 SSD。</summary>
-    public int RamMaxFileSizeMb { get; set; } = 64;
+    /// <summary>
+    /// 允许整文件缓存进入 RAM 的最大单文件尺寸。超过则只进 SSD，不进内存。
+    /// 默认 16MB：比整文件缓存上限小，才能让「只进 SSD」这一档真实存在；
+    /// 两者相等时中间档为空，改这个值不会有任何效果。
+    /// </summary>
+    public int RamMaxFileSizeMb { get; set; } = 16;
 
     /// <summary>
     /// 大文件的块在 SSD 中被命中多少次后提升进 RAM。0 表示热块不进入内存。
@@ -32,9 +36,10 @@ public sealed class CacheOptions
     public int RamChunkPromoteHits { get; set; } = 3;
 
     /// <summary>
-    /// 允许进入缓存的单文件上限（MB），超过则直读后端不缓存。0 表示不限制。
-    /// 默认只缓存小文件：游戏的随机 IO 瓶颈集中在大量小文件上，大文件基本是顺序读，
-    /// 缓存它们既占空间又几乎不降低延迟。
+    /// 整文件缓存的上限（MB）：超过这个大小的文件不做整文件缓存，改走大文件块缓存。
+    /// 0 表示不限制（全部按整文件缓存处理）。
+    /// 默认只对中小文件做整文件缓存：游戏的随机 IO 瓶颈集中在大量小文件上，
+    /// 大文件基本是顺序读，整文件缓存既占空间又几乎不降低延迟。
     /// </summary>
     public double MaxCacheFileSizeMb { get; set; } = 64;
 

@@ -1,0 +1,199 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace NasCache.Core;
+
+/// <summary>多路径聚合的放置策略。</summary>
+public enum PlacementPolicy
+{
+    /// <summary>按后端顺序填充，前一个剩余空间不够了再用下一个。</summary>
+    Sequential,
+
+    /// <summary>选扣除预留后剩余空间最多的后端（按字节均衡，不按文件个数）。</summary>
+    MostFree,
+}
+
+/// <summary>后端易失性分类，决定默认是否只读。</summary>
+public enum BackendKind
+{
+    Local,
+    Usb,
+    Network,
+}
+
+/// <summary>池内的一个后端目录。</summary>
+public sealed class BackendOptions
+{
+    public string Id { get; set; } = "";
+
+    /// <summary>后端物理根目录，例如 D:\Pool 或 \\NAS\Games。</summary>
+    public string Path { get; set; } = "";
+
+    public string Alias { get; set; } = "";
+
+    /// <summary>只读后端：只提供读，绝不接受写入，也不参与放置。</summary>
+    public bool ReadOnly { get; set; }
+
+    public BackendKind Kind { get; set; } = BackendKind.Local;
+
+    /// <summary>用户确认过「易失性后端启用读写」的时间。为空表示未确认。</summary>
+    public DateTime? RiskAcknowledgedUtc { get; set; }
+
+    /// <summary>确认时记录的路径指纹，路径变了要重新确认。</summary>
+    public string? RiskAcknowledgedPathHash { get; set; }
+
+    [JsonIgnore]
+    public bool IsVolatile => Kind is BackendKind.Usb or BackendKind.Network;
+
+    [JsonIgnore]
+    public string DisplayName => string.IsNullOrWhiteSpace(Alias) ? Path : Alias;
+
+    /// <summary>该后端是否已就易失性风险做过确认。</summary>
+    [JsonIgnore]
+    public bool RiskAcknowledged =>
+        !IsVolatile || (!ReadOnly && RiskAcknowledgedUtc.HasValue &&
+                        string.Equals(RiskAcknowledgedPathHash, PathFingerprint(Path), StringComparison.Ordinal));
+
+    public static string PathFingerprint(string path)
+    {
+        var normalized = PathValidator.Normalize(path);
+        return normalized.ToUpperInvariant();
+    }
+
+    public void AcknowledgeRisk(DateTime utcNow)
+    {
+        RiskAcknowledgedUtc = utcNow;
+        RiskAcknowledgedPathHash = PathFingerprint(Path);
+    }
+
+    public BackendOptions Clone() => new()
+    {
+        Id = Id,
+        Path = Path,
+        Alias = Alias,
+        ReadOnly = ReadOnly,
+        Kind = Kind,
+        RiskAcknowledgedUtc = RiskAcknowledgedUtc,
+        RiskAcknowledgedPathHash = RiskAcknowledgedPathHash,
+    };
+}
+
+/// <summary>一个池（= 一个虚拟盘）的完整配置。</summary>
+public sealed class PoolOptions
+{
+    /// <summary>虚拟盘符。同时同步到 <see cref="Cache"/> 的 MountPoint。</summary>
+    public string MountPoint { get; set; } = "X:";
+
+    /// <summary>后端列表。顺序策略按此列表顺序填充。</summary>
+    public List<BackendOptions> Backends { get; set; } = new();
+
+    /// <summary>共用的缓存参数；其 CacheDirectory 即缓存根目录。</summary>
+    public CacheOptions Cache { get; set; } = new();
+
+    public PlacementPolicy Placement { get; set; } = PlacementPolicy.Sequential;
+
+    /// <summary>每个后端预留的空间。为空时取 max(10GB, 1%)。</summary>
+    public long? ReserveBytes { get; set; }
+
+    /// <summary>索引与元数据目录。为空时取 %ProgramData%\NasCache\pool。</summary>
+    public string MetadataRoot { get; set; } = "";
+
+    public int ProbeIntervalMs { get; set; } = 1000;
+
+    public int OfflineAfterMs { get; set; } = 3000;
+
+    /// <summary>列举时跳过的目录名（如 $RECYCLE.BIN）。不承担安全职责。</summary>
+    public List<string> Exclusions { get; set; } = new() { "$RECYCLE.BIN", "System Volume Information" };
+
+    [JsonIgnore]
+    public string CacheRoot => Cache.CacheDirectory;
+
+    public string BackendCacheDirectory(string backendId) =>
+        Path.Combine(CacheRoot, backendId);
+
+    /// <summary>为一个后端生成独立的缓存配置（共用缓存根、按后端分子目录）。</summary>
+    public CacheOptions CreateBackendCacheOptions(BackendOptions backend)
+    {
+        var json = JsonSerializer.Serialize(Cache, CacheOptions.JsonOptions);
+        var options = JsonSerializer.Deserialize<CacheOptions>(json, CacheOptions.JsonOptions) ?? new CacheOptions();
+        options.MountPoint = MountPoint;
+        options.BackendPath = backend.Path;
+        options.CacheDirectory = BackendCacheDirectory(backend.Id);
+        options.ReadOnly = backend.ReadOnly;
+        options.Normalize();
+        return options;
+    }
+
+    /// <summary>把 v0.2.x 的单后端配置迁移成单后端池。</summary>
+    public static PoolOptions FromLegacy(CacheOptions legacy)
+    {
+        var pool = new PoolOptions
+        {
+            MountPoint = legacy.MountPoint,
+            Cache = legacy,
+            Placement = PlacementPolicy.Sequential,
+        };
+        if (!string.IsNullOrWhiteSpace(legacy.BackendPath))
+        {
+            pool.Backends.Add(new BackendOptions
+            {
+                Id = "b1",
+                Path = legacy.BackendPath,
+                ReadOnly = legacy.ReadOnly,
+                Kind = legacy.BackendPath.StartsWith(@"\\", StringComparison.Ordinal)
+                    ? BackendKind.Network
+                    : BackendKind.Local,
+            });
+        }
+        pool.Normalize();
+        return pool;
+    }
+
+    public void Normalize()
+    {
+        Cache ??= new CacheOptions();
+        MountPoint = CacheOptions.NormalizeMountPoint(MountPoint);
+        Cache.MountPoint = MountPoint;
+        Cache.Normalize();
+
+        if (string.IsNullOrWhiteSpace(MetadataRoot))
+        {
+            MetadataRoot = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "NasCache", "pool");
+        }
+        MetadataRoot = Path.GetFullPath(MetadataRoot);
+
+        Backends ??= new List<BackendOptions>();
+        for (var i = 0; i < Backends.Count; i++)
+        {
+            var backend = Backends[i];
+            backend.Path = PathValidator.Normalize(backend.Path);
+            if (string.IsNullOrWhiteSpace(backend.Id)) backend.Id = "b" + (i + 1);
+            if (string.IsNullOrWhiteSpace(backend.Alias)) backend.Alias = backend.Path;
+        }
+
+        Exclusions ??= new List<string>();
+        if (ProbeIntervalMs < 200) ProbeIntervalMs = 200;
+        if (OfflineAfterMs < ProbeIntervalMs) OfflineAfterMs = Math.Max(ProbeIntervalMs * 3, 1000);
+        if (ReserveBytes is < 0) ReserveBytes = 0;
+    }
+
+    public static PoolOptions Load(string path)
+    {
+        var json = File.ReadAllText(path);
+        var options = JsonSerializer.Deserialize<PoolOptions>(json, CacheOptions.JsonOptions) ?? new PoolOptions();
+        options.Normalize();
+        return options;
+    }
+
+    public void Save(string path)
+    {
+        Normalize();
+        var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(this, CacheOptions.JsonOptions));
+        File.Move(tmp, path, overwrite: true);
+    }
+}

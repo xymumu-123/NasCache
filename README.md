@@ -1,65 +1,118 @@
 # NasCache
 
-> 把 SMB/NAS 共享或本地机械硬盘上的游戏库、素材库变成「本地 SSD 速度」的 Windows 透明缓存虚拟盘。
+> 多路径聚合缓存加速存储工具：把分散在多个慢速目录（SMB/NAS、本地机械硬盘、移动硬盘）里的内容合成一个盘符，并给它们加上 RAM + SSD 两级缓存。
 
-NasCache 基于 [Dokan](https://github.com/dokan-dev/dokany) 把慢速后端目录映射成本地盘符（默认 `X:`），并在本地做 RAM + SSD 两级缓存。典型后端包括 SMB/NAS 网络共享、本地 HDD、外接硬盘等；游戏和素材库的随机 IO 瓶颈主要来自大量小文件，本项目把这类读取变成本地命中。大文件顺序读默认直通后端，不做无意义的整包缓存。
+NasCache 基于 [Dokan](https://github.com/dokan-dev/dokany) 把多个后端目录聚合成一个本地盘符（默认 `X:`）。每个后端各自维护一套缓存，缓存层负责把重复读取变成本地命中。
 
-当前版本：**v0.2.2（开发中）**
+- **聚合**：多个目录合成一个命名空间，文件按策略落到其中一个后端，**绝不做块级切分**。
+- **可逆**：卸载后后端就是普通文件夹，没有私有格式；两个后端可以手工合并成一份完整数据。
+- **加速**：小文件整文件缓存、大文件块级缓存、RAM 一级缓存，多后端共用缓存根目录。
+
+当前版本：**v0.3.0**
+
+## 下载
+
+到 [Releases](https://github.com/xymumu-123/NasCache/releases) 页面下载对应版本，解压即用（免安装、自带 .NET 运行时）：
+
+| 文件 | 说明 |
+| --- | --- |
+| `nascache-0.3.0-gui-win-x64.zip` | 图形界面版，解压后双击 `nascache-ui.exe` |
+| `nascache-0.3.0-cli-win-x64.zip` | 命令行版，解压后运行 `nascache.exe` |
+
+首次使用先安装 [Dokan 2.3.1.1000](https://github.com/dokan-dev/dokany/releases/tag/v2.3.1.1000) 驱动，否则无法挂载虚拟盘。GUI 需要管理员权限（挂载 Dokan 必需，已写进 manifest）。
 
 ## 功能特性
 
-- **通用后端目录**：支持 `\\NAS\Share` UNC 路径，也支持 `E:\Games` 这类本地 HDD / 外接盘目录。
-- **透明虚拟盘**：通过 Dokan 挂载，任意程序从 `X:` 读写，无需修改游戏或启动器。
-- **小文件整文件缓存**：≤ 单文件上限（默认 64MB）的文件首次打开后整文件落到本地 SSD，后续随机读全部本地命中。
-- **大文件块级缓存**：超过上限的文件不做整包缓存，只把「被反复随机访问」的 1MB 块落到 SSD，块级 LRU 淘汰；顺序读完全不落盘，避免污染缓存。
-- **RAM 一级缓存**：小文件在 SSD 上被重复命中后提升进内存；大文件的块在 SSD 上被命中 ≥ 3 次后同样提升进内存，命中即零磁盘 IO。
-- **内存池共享**：整文件与热块共用一个 RAM 上限，按最近访问做全局 LRU，热点自然留在内存。
-- **后台整文件预取**：首次打开时后台顺序填充，读取按块等待，不阻塞在整文件下载上。
-- **失效与校验**：基于「文件长度 + 最后写入时间」校验后端版本，有 TTL 复用；写入/删除/重命名立即让对应缓存失效。
-- **目录预热**：按目录把整棵树读入缓存，自动跳过超过单文件上限的大文件。
-- **可视化与 CLI**：WinForms 控制面板（托盘、开机自启、高级设置、命中率曲线）与命令行两种形态。
-- **可观测**：命中率、打开命中率、后端回源流量、SSD/RAM/块缓存占用、淘汰量等统计实时落盘。
+- **多后端聚合**：任意数量、任意顺序的后端目录合成一个盘符，可混合本地磁盘、移动硬盘、SMB/NAS 共享。
+- **两种放置策略**：`顺序填充`（默认，按列表顺序填满一个再用下一个）/ `选剩余最多`（按字节均衡）。只在**创建文件**时决策一次，文件落地后绝不迁移。
+- **目录树镜像 + 文件不重合**：任意相对路径在聚合盘里只对应一个后端的一个文件。因此缓存 key、失效逻辑都不需要特殊处理，也能在卸载后手工合并。
+- **每后端独立只读/读写**：只读后端只提供读，不参与放置。网络共享和 USB 移动硬盘**默认只读**，改成读写需要确认风险。
+- **易失性识别**：UNC / 映射网络盘 / USB 移动硬盘会被自动识别（USB 靠总线类型判断，不依赖 `DriveType`）。
+- **健康心跳**：每秒探测后端，连续失败且超过 3 秒判定离线，状态条与日志会提示；离线时写入**明确报错**，不静默吞掉。
+- **小文件整文件缓存**：不超过「整文件缓存上限」（默认 64MB）的文件首次打开后整文件落到本地 SSD，后续随机读全部本地命中。
+- **大文件块级缓存**：超过上限的文件只把「被反复随机访问」的 1MB 块落到 SSD，块级 LRU 淘汰；顺序读完全不落盘。
+- **RAM 一级缓存**：小文件在 SSD 上被重复命中后提升进内存；大文件热块在 SSD 命中 ≥ 3 次后同样提升，命中即零磁盘 IO。不超过「进内存的文件上限」（默认 16MB）的文件才会整份进内存。
+- **目录预热、失效校验、可观测统计**、WinForms 控制面板与 CLI 两种形态。
 
 ## 适用场景
 
+- **一个盘装下分散的库**：游戏/素材分在多块盘上，单个游戏又放不进任一单盘剩余空间（注意：这是**文件级**聚合，单个文件仍必须放得进某一个后端）。
 - **SMB / NAS 游戏库**：多客户端共享、网络延迟高、随机小文件多，收益最明显。
-- **本地 HDD 机械硬盘目录**：反复启动游戏、加载素材、开发构建缓存或读取大量小文件时，可以减少磁头寻道和重复读取。
-- **外接硬盘 / 移动硬盘**：后端介质较慢且访问模式重复时同样适用。
-- **不适合的场景**：一次性大文件顺序读、后端本身是 NVMe SSD、源文件频繁被外部改写且无法接受 TTL 内旧数据。
+- **本地 HDD 目录**：反复启动游戏、加载素材、开发构建缓存，可减少磁头寻道和重复读取。
+- **不适合**：一次性大文件顺序读、后端本身是 NVMe SSD、需要跨盘条带（RAID-0 式分块）的场景。
 
-> 本地 HDD 场景建议把缓存目录放到 SSD；如果后端和缓存目录都在同一块 HDD 上，加速效果会明显下降，主要只剩 RAM 缓存收益。
+> 本地 HDD 场景建议把缓存目录放到 SSD；如果后端和缓存目录在同一块 HDD 上，加速效果会明显下降，主要只剩 RAM 缓存收益。
 
 ## 工作原理
 
 ```mermaid
 flowchart LR
-    A[程序读取 X:] --> B[Dokan 虚拟盘]
-    B --> C{RAM 命中?}
-    C -->|是| D[内存返回]
-    C -->|否| E{SSD 整文件命中?}
-    E -->|是| D
-    E -->|否| F{大于单文件上限?}
-    F -->|否| G[边读边填充<br/>整文件落 SSD]
-    F -->|是| H[按块读取<br/>重复随机访问的块落 SSD]
-    G --> I[(后端目录<br/>SMB / 本地 HDD)]
-    H --> I
+    A[程序读取 X:] --> B[Dokan 聚合层]
+    B --> C{索引里有这个路径?}
+    C -->|目录| D[只查索引<br/>后端离线也能看到目录]
+    C -->|文件| E[定位所属后端]
+    E --> F{RAM 命中?}
+    F -->|是| G[内存返回]
+    F -->|否| H{SSD 整文件命中?}
+    H -->|是| G
+    H -->|否| I{大于单文件上限?}
+    I -->|否| J[边读边填充<br/>整文件落 SSD]
+    I -->|是| K[按块读取<br/>热块落 SSD]
+    J --> L[(所属后端<br/>SMB / HDD / USB)]
+    K --> L
 ```
 
-- 小文件：首次打开 `FillSession` 在后台顺序预取整个文件，1MB 块逐步落盘，拼满后提交为一个 SSD 对象。
-- 大文件：`ChunkedReadHandle` 逐块读取；只有「非顺序且之前也被非顺序访问过」的块才会整块拉取并异步写入块缓存，因此顺序加载不会产生任何缓存写入。
-- RAM 档：小文件在 SSD 上累计命中 ≥ 2 次后异步提升进内存；大文件的块在 SSD 上累计命中 ≥ 3 次后也会异步提升进内存。两者共用一个内存池并按最近访问做全局 LRU，顺序读永远不会触发提升。
+### 聚合层怎么工作
+
+1. **索引是权威**：`index.jsonl` 记录「相对路径 → 后端」，同时维护目录树。目录语义完全在索引里，物理后端**不会**预先创建空目录，所以后端离线时目录依然可见，也不会残留空壳。
+2. **实体路径 = 后端根 + 相对路径**：所以整份索引可以从后端内容完整重建（`nascache rebuild`），索引丢了不会丢数据。
+3. **放置只发生一次**：新文件按策略选后端，选完就固定；写满不会自动搬到另一个后端，只会返回「磁盘已满」。
+4. **缓存按后端隔离**：每个后端一个 `CacheEngine`，共用缓存根目录但分子目录，避免互相挤占。
+
+## 风险提示与使用范围
+
+- 网络路径受网络状况与服务端状态影响，其稳定性不等同于本地磁盘。
+- **强烈建议**把 SMB / USB 后端配置为「只读后端」。只读模式下后端仅作为数据来源，掉线只表现为暂时读不到，不会产生写入风险。
+- 若在读写模式下使用 SMB / USB 后端，请自行确保网络与设备稳定可靠。因后端离线、请求超时、服务端异常、设备拔出、断电或强制结束进程导致的数据丢失、写入不完整或文件损坏，本工具不承担恢复或赔偿责任。
+- 重要数据请保留独立备份，不要将本工具作为唯一存储位置。
+- 后端目录**不要直接用资源管理器写入**。绕过虚拟盘写入的文件不会进入索引，可能造成同名冲突；如确需直接写入，写完后执行 `nascache rebuild` 重建索引。
+
+## 路径校验规则
+
+唯一要守的不变式：**虚拟盘的命名空间里不能出现工具自身占用的任何目录**，否则会递归（俄罗斯套娃）。
+
+| 场景（程序位于 `D:\program\file`） | 结果 |
+| --- | --- |
+| 添加 `D:\program` | 拒绝（包含程序目录） |
+| 添加 `D:\program\file` | 拒绝（与程序目录相同） |
+| 添加 `D:\` | **拒绝**（包含程序目录） |
+| 添加 `D:\Games` | 允许 |
+| 添加 `E:\` | 允许（程序不在 E 盘） |
+
+此外后端之间不能重复或嵌套，也不能与缓存目录、元数据目录、虚拟盘挂载点重合。
+
+## 手工合并两个后端
+
+聚合盘卸载后，两个后端是「同样的目录结构、不同的文件」，可以直接合并：
+
+```powershell
+# 先卸载虚拟盘，再用 robocopy 合并（/XO 跳过较旧文件，不会覆盖新内容）
+robocopy "D:\PoolA" "D:\PoolB" /E /MOVE /XO
+```
+
+不要用资源管理器拖拽合并：遇到同名目录会逐个询问是否替换，很容易误覆盖。
 
 ## 项目结构
 
 ```
 NasCache.sln
 ├─ src/
-│  ├─ NasCache.Core/     缓存引擎：SsdCacheStore、ChunkCacheStore、FillSession、RamCacheStore、统计
-│  ├─ NasCache.App/      Dokan 文件系统实现 + 命令行入口
-│  └─ NasCache.Gui/      WinForms 控制面板
+│  ├─ NasCache.Core/     缓存引擎 + 聚合核心（PoolOptions / PoolIndex / PoolRouter / Placement / PathValidator）
+│  ├─ NasCache.App/      聚合盘 Dokan 适配层（AggregateFileSystem）+ 命令行入口
+│  └─ NasCache.Gui/      WinForms 控制面板（四页签、后端列表、逐项只读、应用设置）
 ├─ tests/
-│  ├─ NasCache.Core.Tests/   缓存引擎、块缓存、预热、统计测试
-│  └─ NasCache.App.Tests/    Dokan 层参数与路径处理测试
+│  ├─ NasCache.Core.Tests/   缓存引擎、块缓存、索引、放置、路由、路径校验测试
+│  └─ NasCache.App.Tests/    聚合盘 Dokan 层行为测试（多后端命名空间、放置、删除、改名）
 └─ scripts/
    ├─ install-dokan.ps1   安装 Dokan 驱动（缺失时自动下载）
    └─ mount-selftest.ps1  挂载 + 读取正确性/缓存命中自测
@@ -71,8 +124,6 @@ NasCache.sln
 - [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
 - [Dokan 2.3.1.1000](https://github.com/dokan-dev/dokany/releases/tag/v2.3.1.1000)（挂载虚拟盘的前置驱动）
 - 管理员权限（Dokan 挂载所需，GUI 的 manifest 已声明 `requireAdministrator`）
-
-> 仓库不提交本地 SDK（`.dotnet/`）、NuGet 包缓存（`.packages/`）、Dokan 安装包（`.tools/`）和构建产物（`dist/`、`bin/`、`obj/`），详见 [.gitignore](.gitignore)。
 
 ## 构建与测试
 
@@ -95,7 +146,18 @@ dotnet publish src\NasCache.Gui\NasCache.Gui.csproj -c Release -r win-x64 `
   -p:IncludeNativeLibrariesForSelfExtract=true -o dist\nascache-gui
 ```
 
-项目会自动把 `C:\Program Files\Dokan\Dokan Library-2.3.1\dokan2.dll` 复制到输出目录；如果未安装 Dokan，该项会被跳过（挂载会失败）。
+## 界面概览
+
+主窗口分四个页签，顶部缓存状态区与底部按钮栏在任意页签下都可见：
+
+| 页签 | 内容 |
+| --- | --- |
+| 存储布局 | 后端目录列表（增删、上下移动、逐项只读）、放置策略、每后端预留空间 |
+| 缓存策略 | 缓存目录、SSD / RAM 容量、两级文件分档（进内存上限 / 整文件缓存上限）、后台预取 |
+| 一致性 | 打开时版本校验、校验结果复用秒数、后端离线时是否继续用缓存 |
+| 程序与日志 | 托盘与开机自启、日志级别与路径、CLI 配置导入导出 |
+
+改完设置后底部会显示「● 有未应用的更改」，点 **应用设置** 才写入配置：未挂载时只保存，已挂载时会询问是否立即重新挂载；缓存参数必须重新挂载才生效。后端列表的增删与排序是即时保存的。托盘与开机自启即时生效，不参与这套流程。
 
 ## 快速开始
 
@@ -106,116 +168,125 @@ dotnet publish src\NasCache.Gui\NasCache.Gui.csproj -c Release -r win-x64 `
    ```
 
 2. 启动 GUI（会请求管理员权限）：运行 `dist\nascache-gui\nascache-ui.exe`。
-3. 选择后端目录（UNC 网络共享或本地 HDD 目录）、本地缓存目录、SSD/RAM 容量，点击「挂载」。
-4. 从 `X:` 打开文件即可，缓存状态与命中率会实时刷新。
+3. 添加一个或多个后端目录：本地磁盘默认读写，网络共享 / 移动硬盘默认只读。
+4. 选择本地缓存目录、SSD/RAM 容量和放置策略，点击「应用设置」保存，再点「挂载」。
+5. 从 `X:` 打开文件即可，缓存状态、每后端可用空间与命中率会实时刷新。
 
-> 后端建议直接填 UNC 路径（如 `\\NAS\Games`）或本地绝对路径（如 `E:\Games`）。提权后的进程看不到当前用户映射的网络盘符，GUI 会自动把选中的映射盘解析成 UNC；本地 HDD 路径不受影响。
+> 提权后的进程看不到当前用户映射的网络盘符，GUI 会把选中的映射盘解析成 UNC；本地路径不受影响。
 
 ## 命令行用法
 
 ```text
 nascache mount   [选项]           挂载虚拟盘（默认命令，常驻运行）
-nascache status  [选项]           查看最近一次运行的缓存/后端统计
+nascache status  [选项]           查看各后端最近一次的运行统计
 nascache warm <虚拟路径> [选项]   预热：把指定目录整树读入缓存
 nascache bench <虚拟文件> [选项]  对单个文件测试顺序/随机读取性能
-nascache purge   [选项]           清空 SSD 缓存
-nascache init    [选项]           生成默认配置文件
+nascache purge   [选项]           清空所有后端的 SSD 缓存
+nascache rebuild [选项]           从后端实际内容重建索引
+nascache init    [选项]           生成默认池配置
 ```
 
 常用示例：
 
 ```powershell
-# 挂载 SMB/NAS 后端：把 \\NAS\Games 映射成 X:，SSD 缓存上限 300GB
-nascache mount --mount=X: --backend=\\NAS\Games --cache=D:\NasCache --ssd-gb=300
+# 一个盘装两个后端：先填 E:\Games，满了再用 D:\Assets
+nascache mount --mount=X: --backend=E:\Games --backend=D:\Assets --cache=C:\NasCache --ssd-gb=300
 
-# 挂载本地 HDD 后端：把 E:\Games 映射成 X:，缓存放到 SSD
-nascache mount --mount=X: --backend=E:\Games --cache=D:\NasCache --ssd-gb=300
+# 网络共享只读 + 本地盘读写
+nascache mount --backend=\\NAS\Movies --backend=E:\Downloads --cache=C:\NasCache
 
-# 预热某个游戏目录（自动跳过超过单文件上限的大文件）
-nascache warm \SteamLibrary\steamapps\common\SomeGame --cache=D:\NasCache
+# 按剩余空间均衡放置
+nascache mount --backend=E:\A --backend=F:\B --placement=mostfree --cache=C:\NasCache
 
-# 查看统计
-nascache status --cache=D:\NasCache
+# 从后端重建索引（比如手工拷入过文件）
+nascache rebuild --backend=E:\Games --backend=D:\Assets --metadata=C:\NasCache\pool
+
+# 预热某个目录（自动跳过超过单文件上限的大文件）
+nascache warm \SteamLibrary\steamapps\common\SomeGame --cache=C:\NasCache
 
 # 测试单文件顺序/随机读性能
-nascache bench \games\sample.bin --cache=D:\NasCache --iterations=3 --random-ops=2000
+nascache bench \games\sample.bin --cache=C:\NasCache --iterations=3 --random-ops=2000
 ```
 
 常用参数：
 
 | 参数 | 说明 |
 | --- | --- |
-| `--config=<路径>` | 配置文件路径，默认当前目录 `nascache.json` |
+| `--config=<路径>` | 缓存参数配置，默认当前目录 `nascache.json` |
+| `--pool-config=<路径>` | 池配置，默认与缓存配置同目录的 `nascache.pool.json` |
+| `--metadata=<路径>` | 索引/元数据目录，默认 `%ProgramData%\NasCache\pool` |
 | `--mount=<X:>` | 虚拟盘符 |
-| `--backend=<路径>` | 后端存储，支持 `\\NAS\Share` 或本地目录 |
-| `--cache=<路径>` | SSD 缓存目录，必须位于本地磁盘 |
-| `--ssd-gb=<数字>` | SSD 缓存容量上限，`0` 表示不限制 |
+| `--backend=<路径>` | 后端目录，**可重复指定**，顺序即填充顺序 |
+| `--readonly` | 所有后端只读 |
+| `--readonly-backend=<id>` | 指定后端只读，可重复（`b1`、`b2` 或路径） |
+| `--placement=<策略>` | `sequential`（默认）/ `mostfree` |
+| `--reserve-gb=<数字>` | 每后端预留空间，默认 `max(10GB, 1%)` |
+| `--cache=<路径>` | SSD 缓存根目录，必须位于本地磁盘 |
+| `--ssd-gb=<数字>` | SSD 缓存容量上限（所有后端合计），`0` 表示不限制 |
 | `--ram-mb=<数字>` | RAM 缓存容量，`0` 表示关闭 |
 | `--ram-max-mb=<数字>` | 允许进入 RAM 的单文件上限 |
 | `--max-file-mb=<数字>` | 允许整文件缓存的单文件上限，`0` 表示不限制 |
 | `--block-kb=<数字>` | 填充块 / 大文件块缓存大小，默认 1024 |
 | `--ttl=<秒>` | 后端文件校验结果复用时间，默认 60 |
-| `--exit-after=<秒>` | 运行指定秒数后自动卸载（测试/定时任务用） |
-| `--no-ram` / `--no-prefetch` / `--no-validate` / `--readonly` | 关闭对应能力 |
-
-## 本地 HDD 与 SMB 对比测试
-
-可以用现有 `bench` 命令对同一份相对路径的文件做 A/B 测试：
-
-```powershell
-# 准备两份配置
-nascache init --config=smb.json --backend=\\NAS\Games --cache=D:\NasCache
-nascache init --config=hdd.json --backend=E:\Games --cache=D:\NasCache
-
-# 分别在两种后端上测试同一相对路径文件
-nascache bench \games\sample.bin --config=smb.json --iterations=3 --random-ops=2000
-nascache bench \games\sample.bin --config=hdd.json --iterations=3 --random-ops=2000
-```
-
-观察两组输出中的「顺序读取来源」和「随机 4KB 读取平均耗时」：
-
-- 第 1 轮通常显示来源为「后端」，代表冷读；
-- 第 2、3 轮如果显示 RAM/SSD，代表重复访问走缓存；
-- 本地 HDD 的收益通常在小文件、重复读和随机读上更明显；SMB/NAS 的收益通常还包含减少网络往返。
+| `--exit-after=<秒>` | 运行指定秒数后自动卸载（测试用） |
+| `--no-ram` / `--no-prefetch` / `--no-validate` / `--quiet` | 关闭对应能力 |
 
 ## 配置项
 
-配置保存在 `nascache.json`（CLI）或 `%ProgramData%\NasCache\ui-config.json`（GUI），字段与默认值：
+池配置保存在 `nascache.pool.json`（CLI）或 `%ProgramData%\NasCache\ui-pool.json`（GUI）：
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `MountPoint` | `X:` | 虚拟盘符 |
-| `BackendPath` | `\\NAS\Games` | 后端目录，支持 UNC 网络共享或本地 HDD 目录 |
-| `CacheDirectory` | `D:\NasCache` | 本地 SSD 缓存目录 |
+| `Backends[]` | 空 | 后端列表，顺序即填充顺序 |
+| `Backends[].ReadOnly` | 按类型 | 只读后端只提供读，不参与放置 |
+| `Backends[].Kind` | 自动识别 | `Local` / `Usb` / `Network` |
+| `Placement` | `Sequential` | `Sequential` / `MostFree` |
+| `ReserveBytes` | `null` | 每后端预留空间，空则 `max(10GB, 1%)` |
+| `ProbeIntervalMs` | `1000` | 后端心跳间隔 |
+| `OfflineAfterMs` | `3000` | 连续失败多久判定离线 |
+| `Exclusions` | `$RECYCLE.BIN` 等 | 列举后端时跳过的系统目录（不承担安全职责） |
+
+缓存参数（`Cache` 字段）：
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CacheDirectory` | `D:\NasCache` | 本地 SSD 缓存根目录 |
 | `SsdCacheSizeGb` | `5` | SSD 缓存上限，整文件与块缓存共用 |
 | `RamCacheEnabled` | `true` | 是否启用 RAM 一级缓存 |
 | `RamCacheSizeMb` | `1024` | RAM 缓存上限 |
-| `RamMaxFileSizeMb` | `64` | 允许提升进 RAM 的单文件上限 |
-| `RamChunkPromoteHits` | `3` | 大文件块在 SSD 上被命中多少次后提升进 RAM，`0` 表示不提升 |
-| `MaxCacheFileSizeMb` | `64` | 超过该大小不做整文件缓存，改走块缓存 |
+| `RamMaxFileSizeMb` | `16` | 进内存的文件上限：不超过它才整份进 RAM |
+| `RamChunkPromoteHits` | `3` | 大文件块在 SSD 命中多少次后提升进 RAM，`0` 表示不提升 |
+| `MaxCacheFileSizeMb` | `64` | 整文件缓存上限：超过该大小不做整文件缓存，改走块缓存 |
 | `PrefetchOnOpen` | `true` | 首次打开后是否后台整文件预取 |
 | `BlockSizeKb` | `1024` | 填充块 / 块缓存大小 |
 | `BackendReadConcurrency` | `4` | 单文件填充并发回源数 |
 | `ValidateOnOpen` | `true` | 打开时校验后端文件是否变化 |
 | `ValidateTtlSeconds` | `60` | 校验结果复用秒数 |
 | `ServeStaleWhenBackendUnavailable` | `true` | 后端暂时不可达时继续用已有缓存 |
-| `ReadOnly` | `false` | 只读模式，拒绝所有写入 |
 | `LogLevel` | `Info` | `Debug` / `Info` / `Warn` / `Error` |
 | `StatsIntervalSeconds` | `10` | 统计刷新间隔 |
 
-> 容量建议：**SSD 上限 ≥ 内存上限 × 5**（默认 1GB 内存 / 5GB SSD）。内存负责最热的一层，SSD 需要更大的空间容纳热数据的长尾；比例低于 1:5 时热块容易被挤出 SSD，命中率会下降。
+> 容量建议：**SSD 上限 ≥ 内存上限 × 5**（默认 1GB 内存 / 5GB SSD）。
 
 ## 缓存目录结构
 
 ```
 <cache>/
-├─ objects/<xx>/<key>.blob      # 小文件整文件数据
-├─ objects/<xx>/<key>.json      # 小文件元数据（版本、访问时间）
-├─ chunks/<xx>/<key>.json       # 大文件版本信息
-├─ chunks/<xx>/<key>/<n>.bin    # 大文件块数据
-├─ temp/                        # 写入临时文件
-├─ logs/nascache.log            # 运行日志
-└─ stats.json                   # 统计快照
+├─ <backendId>/                 # 每个后端一套缓存，共用根目录
+│  ├─ objects/<xx>/<key>.blob   # 小文件整文件数据
+│  ├─ objects/<xx>/<key>.json   # 小文件元数据
+│  ├─ chunks/<xx>/<key>.json    # 大文件版本信息
+│  ├─ chunks/<xx>/<key>/<n>.bin # 大文件块数据
+│  ├─ logs/nascache.log         # 运行日志
+│  └─ stats.json                # 统计快照
+└─ ...
+```
+
+元数据目录（默认 `%ProgramData%\NasCache\pool`）：
+
+```
+index.jsonl     # 权威索引：相对路径 → 后端 + 目录树
 ```
 
 ## 统计指标
@@ -224,33 +295,47 @@ nascache bench \games\sample.bin --config=hdd.json --iterations=3 --random-ops=2
 | --- | --- |
 | 命中率 `HitRate` | 本地（RAM + SSD 整文件 + SSD 块）服务字节数 / 总读取字节数 |
 | 打开命中率 `OpenHitRate` | 打开文件时已有缓存的次数 / 总打开次数 |
-| 后端回源流量 `NetworkReadBytes` | 实际从后端读取的字节数（含预取与块填充） |
+| 后端回源流量 | 实际从后端读取的字节数（含预取与块填充），所有后端合计 |
 | SSD 已用 | 整文件缓存 + 块缓存占用 |
 | RAM 已用 | 内存档缓存占用 |
 | 淘汰 | SSD 容量超限时被淘汰的条目数与字节数 |
 
 ## 已知限制
 
-- **写入直通**：写入直接落后端并让对应缓存失效，没有写回缓存，写入性能仍取决于后端介质或网络。
-- **大文件只缓存热块**：顺序读取不会进入块缓存；随机小读首次命中时最多带来一个块（默认 1MB）的读放大。
-- **RAM 档范围**：只有真正被反复命中的数据才会进内存（小文件 ≥ 2 次、热块 ≥ 3 次 SSD 命中），冷数据始终留在 SSD。
-- **缓存目录必须是本地磁盘**，放在网络盘上会失去意义；本地 HDD 后端建议搭配 SSD 缓存目录。
+- **单文件不能跨后端**：聚合是文件级的，一个文件必须完整落在某一个后端。放不进任何一个后端的单个大文件仍然放不下。
+- **写满不迁移**：写入过程中后端写满会返回「磁盘已满」，不会自动搬到另一个后端（避免句柄与映射失效、数据残片）。可以手动把目录迁到别的后端后再写。
+- **写入直通**：写入直接落后端并让对应缓存失效，没有写回缓存。
+- **大文件只缓存热块**：顺序读取不进入块缓存；随机小读首次命中最多带来一个块（默认 1MB）的读放大。
+- **缓存目录必须是本地磁盘**；本地 HDD 后端建议搭配 SSD 缓存目录。
 - **版本校验**依赖文件长度与最后写入时间，后端文件被原地改写且时间戳未变时无法感知。
-- **挂载需要管理员权限**，提权进程访问 UNC 后端时建议使用 UNC 路径而非映射盘符。
+- **索引与后端不一致**：绕过虚拟盘直接写入后端后，需要 `nascache rebuild` 重建索引。
 
 ## 常见问题
 
-**本地机械硬盘能用吗？**
-能。GUI 和 CLI 都支持把本地 HDD 目录作为后端。第一次读取仍走 HDD，重复读取才可能命中 RAM/SSD。缓存目录最好放在 SSD；如果缓存也放在同一块 HDD，收益会明显变小。
+**两个盘加起来够但单个盘不够，能装下一个大游戏吗？**
+不能。文件级聚合不会把一个文件拆到两个后端。只有把游戏装在单个后端里、或改用其他方案才行。
 
-**从 `X:` 启动游戏提示缺少 dll？**
-先确认虚拟盘处于挂载状态，并且是从 `X:` 而不是后端原始路径启动；缺少的 dll 需要能通过同一虚拟盘访问到。
+**卸载后数据会不会乱？**
+不会。后端就是普通文件夹：目录结构两边一致，文件不重复。用 `robocopy /E /MOVE /XO` 合并即可，也可以直接单独使用某一个后端。
+
+**为什么网络盘是只读的？**
+默认安全姿态。只读同样能拿到完整的读取加速；确实需要写入时，在 GUI 里切换并确认风险即可。
 
 **命中率很低？**
-首次运行全是冷数据，命中率会随重复访问逐步上升；SSD 上限过小会导致热数据被反复淘汰，可以调大 `SsdCacheSizeGb`。
+首次运行全是冷数据，命中率会随重复访问逐步上升；SSD 上限过小会导致热数据反复被淘汰。
 
-**缓存目录占满磁盘？**
-在 GUI 中「清空缓存」，或直接删除 `<cache>/objects`、`<cache>/chunks`；也可以调小 `SsdCacheSizeGb` 让 LRU 自动淘汰。
+**后端离线会怎样？**
+读取：开了 `ServeStaleWhenBackendUnavailable` 就继续用已有缓存，否则报错。写入：直接失败并提示检查设备，不会静默成功。状态条会显示离线后端数量，日志里也有对应记录。
+
+## 版本历史
+
+| 版本 | 主要变化 |
+| --- | --- |
+| v0.3.0 | 多路径聚合存储：多个后端目录合成一个盘符、两种放置策略、索引即权威、逐后端只读、离线 failover；GUI 改为四页签并新增「应用设置」 |
+| v0.2.2 | 访问模式改回单选按钮；后端支持本地 HDD；修复大文件在后端变化后 RAM 热块残留旧数据 |
+| v0.2.1 | GUI 高级设置、全量配置项、读写模式滑块 |
+| v0.2.0 | 大文件热块提升 RAM 缓存与全局 LRU |
+| v0.1.0 | 首个版本：SMB 网络共享透明缓存盘 |
 
 ## 许可证
 

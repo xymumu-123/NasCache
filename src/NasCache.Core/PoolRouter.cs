@@ -1,0 +1,704 @@
+using System.Runtime.InteropServices;
+
+namespace NasCache.Core;
+
+public enum PoolError
+{
+    None,
+    NotFound,
+    PathNotFound,
+    AccessDenied,
+    DiskFull,
+    BackendOffline,
+    AlreadyExists,
+    DirectoryNotEmpty,
+    InvalidPath,
+    Sharing,
+    Io,
+    NotSupported,
+}
+
+public sealed class PoolException : Exception
+{
+    public PoolException(PoolError error, string message, Exception? inner = null) : base(message, inner) => Error = error;
+
+    public PoolError Error { get; }
+}
+
+/// <summary>一个后端的运行时状态。</summary>
+public sealed class BackendRuntime
+{
+    public required BackendOptions Options { get; init; }
+    public required CacheOptions CacheOptions { get; init; }
+    public required CacheEngine Engine { get; init; }
+    public required string Root { get; init; }
+
+    public string Id => Options.Id;
+    public bool Online { get; internal set; }
+    public bool Degraded { get; internal set; }
+    public long FreeBytes { get; internal set; }
+    public long TotalBytes { get; internal set; }
+    public int ConsecutiveFailures { get; internal set; }
+    public long OfflineSinceUtcTicks { get; internal set; }
+
+    public long CachedBytes => Engine.CachedBytes + Engine.CachedChunkBytes;
+}
+
+public sealed record ResolvedFile(string RelativePath, BackendRuntime Backend, string PhysicalPath, FileRecord Record);
+
+public sealed record PoolEntry(string Name, bool IsDirectory, long Length, long LastWriteUtcTicks);
+
+public sealed record BackendStateChange(string BackendId, bool Online, long FreeBytes, long TotalBytes);
+
+/// <summary>
+/// 多路径聚合的路由层：索引决定文件归属，后端只承载实体。
+/// 缓存按后端隔离（每个后端一个 CacheEngine），共用缓存根目录。
+/// </summary>
+public sealed class PoolRouter : IDisposable
+{
+    public const long DefaultReserveBytes = Placement.MinimumReserveBytes;
+
+    private readonly PoolOptions _options;
+    private readonly Log _log;
+    private readonly PoolIndex _index;
+    private readonly Dictionary<string, BackendRuntime> _backends = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _order = new();
+    private readonly Dictionary<string, HashSet<string>> _pendingCleanup = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _failures = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<string, bool>? _probe;
+    private readonly Func<string, (long Free, long Total)>? _spaceQuery;
+    private readonly object _sync = new();
+    private Timer? _timer;
+    private bool _disposed;
+
+    public PoolRouter(PoolOptions options, Log log, Func<string, bool>? probe = null,
+        Func<string, (long Free, long Total)>? spaceQuery = null)
+    {
+        _options = options;
+        _options.Normalize();
+        _log = log;
+        _probe = probe;
+        _spaceQuery = spaceQuery;
+        _index = new PoolIndex(_options.MetadataRoot);
+    }
+
+    public PoolOptions Options => _options;
+    public PoolIndex Index => _index;
+    public IReadOnlyList<BackendRuntime> Backends => _order.Select(id => _backends[id]).ToList();
+
+    public event Action<BackendStateChange>? BackendStateChanged;
+
+    public void Initialize()
+    {
+        Directory.CreateDirectory(_options.CacheRoot);
+
+        foreach (var backend in _options.Backends)
+        {
+            var cacheOptions = _options.CreateBackendCacheOptions(backend);
+            var engine = new CacheEngine(cacheOptions, _log);
+            engine.Initialize();
+
+            var runtime = new BackendRuntime
+            {
+                Options = backend,
+                CacheOptions = cacheOptions,
+                Engine = engine,
+                Root = backend.Path.TrimEnd('\\'),
+                Online = true,
+            };
+            _backends[backend.Id] = runtime;
+            _order.Add(backend.Id);
+        }
+
+        _index.Load();
+
+        // 首次运行或索引被删：从后端实际内容重建，保证已有文件立刻可见。
+        if (!_index.HasSnapshot) RebuildIndex();
+
+        ProbeAll();
+
+        var interval = Math.Max(200, _options.ProbeIntervalMs);
+        _timer = new Timer(_ => ProbeAll(), null, interval, interval);
+    }
+
+    // ---------- 健康探测 ----------
+
+    /// <summary>从后端实际内容重建索引（索引只做加速，磁盘才是事实来源）。</summary>
+    public void RebuildIndex()
+    {
+        var backends = _order.Select(id => (_backends[id].Id, _backends[id].Root)).ToList();
+        _index.RebuildFromDisk(backends, _options.Exclusions);
+        _index.Compact();
+        _log.Info($"索引已从后端重建：{_index.FileCount} 个文件，{_index.Directories.Count} 个目录");
+    }
+
+    public void ProbeAll()
+    {
+        foreach (var id in _order)
+        {
+            var runtime = _backends[id];
+            bool ok;
+            try
+            {
+                ok = _probe?.Invoke(runtime.Root) ?? Directory.Exists(runtime.Root);
+            }
+            catch
+            {
+                ok = false;
+            }
+
+            if (ok)
+            {
+                runtime.ConsecutiveFailures = 0;
+                runtime.Degraded = false;
+                if (!runtime.Online)
+                {
+                    runtime.Online = true;
+                    runtime.OfflineSinceUtcTicks = 0;
+                    _log.Info($"后端已恢复：{runtime.Options.DisplayName}");
+                    FlushPendingCleanup(runtime);
+                    Raise(runtime);
+                }
+            }
+            else
+            {
+                runtime.ConsecutiveFailures++;
+                runtime.Degraded = runtime.Online;
+                var elapsed = runtime.ConsecutiveFailures * Math.Max(200, _options.ProbeIntervalMs);
+                if (runtime.Online && elapsed >= _options.OfflineAfterMs)
+                {
+                    runtime.Online = false;
+                    runtime.OfflineSinceUtcTicks = DateTime.UtcNow.Ticks;
+                    _log.Warn($"后端离线：{runtime.Options.DisplayName}（连续 {runtime.ConsecutiveFailures} 次探测失败）");
+                    Raise(runtime);
+                }
+            }
+
+            try
+            {
+                var space = _spaceQuery?.Invoke(runtime.Root) ?? VolumeInfo.Query(runtime.Root);
+                runtime.FreeBytes = space.Free;
+                runtime.TotalBytes = space.Total;
+            }
+            catch
+            {
+                // 保留上一次的读数
+            }
+        }
+    }
+
+    private void Raise(BackendRuntime runtime) =>
+        BackendStateChanged?.Invoke(new BackendStateChange(runtime.Id, runtime.Online, runtime.FreeBytes, runtime.TotalBytes));
+
+    // ---------- 路径与查找 ----------
+
+    public static string ToRelative(string? dokanPath) =>
+        PoolIndex.Normalize((dokanPath ?? string.Empty).Replace('/', '\\').Trim('\\'));
+
+    public ResolvedFile? Locate(string? dokanPath)
+    {
+        var rel = ToRelative(dokanPath);
+        if (rel.Length == 0) return null;
+        var record = _index.TryGet(rel);
+        if (record == null) return null;
+        if (!_backends.TryGetValue(record.BackendId, out var runtime)) return null;
+        return new ResolvedFile(rel, runtime, Combine(runtime.Root, rel), record);
+    }
+
+    public static string Combine(string root, string relativePath) =>
+        relativePath.Length == 0 ? root : Path.Combine(root, relativePath);
+
+    private BackendRuntime RequireBackend(string id) =>
+        _backends.TryGetValue(id, out var runtime)
+            ? runtime
+            : throw new PoolException(PoolError.NotFound, $"后端不存在：{id}");
+
+    // ---------- 目录 ----------
+
+    public bool DirectoryExists(string? dokanPath)
+    {
+        var rel = ToRelative(dokanPath);
+        return _index.ContainsDirectory(rel);
+    }
+
+    public IReadOnlyList<PoolEntry> List(string? dokanPath)
+    {
+        var rel = ToRelative(dokanPath);
+        if (rel.Length > 0 && !_index.ContainsDirectory(rel))
+            throw new PoolException(PoolError.PathNotFound, $"目录不存在：{dokanPath}");
+
+        var result = new List<PoolEntry>();
+        foreach (var name in _index.ListNames(rel))
+        {
+            var childRel = rel.Length == 0 ? name : rel + "\\" + name;
+            if (_index.ContainsDirectory(childRel))
+            {
+                result.Add(new PoolEntry(name, true, 0, 0));
+                continue;
+            }
+
+            var record = _index.TryGet(childRel);
+            if (record == null) continue;
+            result.Add(new PoolEntry(name, false, record.Length, record.LastWriteUtcTicks));
+        }
+
+        return result;
+    }
+
+    public void CreateDirectory(string? dokanPath)
+    {
+        var rel = ToRelative(dokanPath);
+        if (rel.Length == 0) return;
+        if (_index.TryGet(rel) != null)
+            throw new PoolException(PoolError.AlreadyExists, $"同名文件已存在：{dokanPath}");
+        _index.AddDirectory(rel);
+    }
+
+    public void DeleteDirectory(string? dokanPath)
+    {
+        var rel = ToRelative(dokanPath);
+        if (rel.Length == 0) throw new PoolException(PoolError.AccessDenied, "不能删除虚拟盘根目录。");
+        if (!_index.ContainsDirectory(rel))
+            throw new PoolException(PoolError.PathNotFound, $"目录不存在：{dokanPath}");
+
+        // 目录里只剩文件在索引里登记，所以由索引判断是否为空。
+        if (!_index.RemoveDirectory(rel))
+            throw new PoolException(PoolError.DirectoryNotEmpty, $"目录非空：{dokanPath}");
+
+        // 后端上可能残留自动补建的空目录，尽力清理，失败不影响语义。
+        foreach (var id in _order)
+        {
+            var runtime = _backends[id];
+            if (!runtime.Online) continue;
+            try
+            {
+                var physical = Combine(runtime.Root, rel);
+                if (Directory.Exists(physical) && !Directory.EnumerateFileSystemEntries(physical).Any())
+                    Directory.Delete(physical);
+            }
+            catch
+            {
+                // 忽略
+            }
+        }
+    }
+
+    // ---------- 打开与读写 ----------
+
+    public ICachedReadHandle OpenRead(string? dokanPath)
+    {
+        var resolved = Locate(dokanPath)
+                       ?? throw new PoolException(PoolError.NotFound, $"文件不存在：{dokanPath}");
+
+        if (!resolved.Backend.Online && !resolved.Backend.CacheOptions.ServeStaleWhenBackendUnavailable)
+            throw new PoolException(PoolError.BackendOffline, $"后端离线：{resolved.Backend.Options.DisplayName}");
+
+        try
+        {
+            return resolved.Backend.Engine.OpenRead(resolved.RelativePath, resolved.PhysicalPath);
+        }
+        catch (FileNotFoundException ex)
+        {
+            throw new PoolException(PoolError.NotFound, ex.Message, ex);
+        }
+        catch (IOException ex)
+        {
+            throw resolved.Backend.Online
+                ? new PoolException(PoolError.Io, ex.Message, ex)
+                : new PoolException(PoolError.BackendOffline, $"后端离线：{resolved.Backend.Options.DisplayName}", ex);
+        }
+    }
+
+    /// <summary>
+    /// 打开写入流。新建文件时按策略选后端（可跳过离线后端）；
+    /// 已有文件只写回它所在的后端，后端离线则报错，绝不改道。
+    /// </summary>
+    public FileStream OpenWrite(string? dokanPath, FileMode mode, FileAccess access, FileShare share, FileOptions options)
+    {
+        var rel = ToRelative(dokanPath);
+        if (rel.Length == 0) throw new PoolException(PoolError.AccessDenied, "不能写虚拟盘根目录。");
+
+        var existing = _index.TryGet(rel);
+        if (existing != null)
+        {
+            var runtime = RequireBackend(existing.BackendId);
+            if (runtime.Options.ReadOnly)
+                throw new PoolException(PoolError.AccessDenied, $"后端为只读：{runtime.Options.DisplayName}");
+            if (!runtime.Online)
+                throw new PoolException(PoolError.BackendOffline,
+                    $"文件所在后端离线：{runtime.Options.DisplayName}。为避免产生两份副本，本次写入已拒绝。");
+
+            var physical = Combine(runtime.Root, rel);
+            var stream = OpenStream(physical, mode, access, share, options, rel);
+            runtime.Engine.Invalidate(rel);
+            return stream;
+        }
+
+        if (mode == FileMode.Open || mode == FileMode.Truncate)
+            throw new PoolException(PoolError.NotFound, $"文件不存在：{dokanPath}");
+
+        var chosen = Placement.Choose(_options, SnapshotCandidates());
+        if (!chosen.Ok)
+        {
+            throw chosen.Failure switch
+            {
+                PlacementFailure.NoWritableBackend => new PoolException(PoolError.AccessDenied, "没有可写的后端（全部为只读）。"),
+                PlacementFailure.AllOffline => new PoolException(PoolError.BackendOffline, "所有可写后端都不可达，请检查存储设备状态。"),
+                _ => new PoolException(PoolError.DiskFull, "所有可写后端都已低于预留空间。"),
+            };
+        }
+
+        var target = _backends[_order[chosen.Index]];
+        var targetPath = Combine(target.Root, rel);
+        EnsurePhysicalDirectory(target, rel);
+
+        var created = OpenStream(targetPath, mode, access, share, options, rel);
+        _index.Put(new FileRecord(rel, target.Id, 0, DateTime.UtcNow.Ticks));
+        target.Engine.Invalidate(rel);
+        return created;
+    }
+
+    private static FileStream OpenStream(string physicalPath, FileMode mode, FileAccess access, FileShare share,
+        FileOptions options, string rel)
+    {
+        var modeToUse = mode switch
+        {
+            FileMode.Create => FileMode.Create,
+            FileMode.CreateNew => FileMode.CreateNew,
+            FileMode.Append => FileMode.Append,
+            FileMode.OpenOrCreate => FileMode.OpenOrCreate,
+            _ => mode,
+        };
+
+        try
+        {
+            return new FileStream(physicalPath, modeToUse, access, share, 64 * 1024,
+                options & (FileOptions.SequentialScan | FileOptions.RandomAccess | FileOptions.WriteThrough));
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new PoolException(PoolError.AccessDenied, $"无法写入：{physicalPath}", ex);
+        }
+        catch (DirectoryNotFoundException ex)
+        {
+            throw new PoolException(PoolError.PathNotFound, $"后端目录不存在：{physicalPath}", ex);
+        }
+        catch (IOException ex) when ((ex.HResult & 0xFFFF) == 183)
+        {
+            throw new PoolException(PoolError.AlreadyExists, $"同名文件已存在：{rel}", ex);
+        }
+        catch (IOException ex) when ((ex.HResult & 0xFFFF) is 32 or 33)
+        {
+            throw new PoolException(PoolError.Sharing, $"文件被占用：{rel}", ex);
+        }
+        catch (IOException ex) when ((ex.HResult & 0xFFFF) is 39 or 112)
+        {
+            throw new PoolException(PoolError.DiskFull, "磁盘空间不足。", ex);
+        }
+        catch (IOException ex)
+        {
+            throw new PoolException(PoolError.Io, ex.Message, ex);
+        }
+    }
+
+    private static void EnsurePhysicalDirectory(BackendRuntime runtime, string relativePath)
+    {
+        var parent = PoolIndex.ParentOf(relativePath);
+        if (parent.Length == 0) return;
+        var physical = Path.Combine(runtime.Root, parent);
+        if (!Directory.Exists(physical)) Directory.CreateDirectory(physical);
+    }
+
+    /// <summary>写入结束（或刷盘）后把长度与时间写回索引。</summary>
+    public void CommitWrite(string? dokanPath, long length, DateTime? lastWriteUtc = null)
+    {
+        var rel = ToRelative(dokanPath);
+        var record = _index.TryGet(rel);
+        if (record == null) return;
+        _index.UpdateMetadata(rel, length, (lastWriteUtc ?? DateTime.UtcNow).Ticks);
+        if (_backends.TryGetValue(record.BackendId, out var runtime)) runtime.Engine.Invalidate(rel);
+    }
+
+    /// <summary>写入中途失败：登记残片，等后端恢复后清理。</summary>
+    public void NotifyPartialWrite(string? dokanPath)
+    {
+        var rel = ToRelative(dokanPath);
+        var record = _index.TryGet(rel);
+        if (record == null) return;
+
+        lock (_sync)
+        {
+            if (!_pendingCleanup.TryGetValue(record.BackendId, out var set))
+            {
+                set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                _pendingCleanup[record.BackendId] = set;
+            }
+            set.Add(rel);
+        }
+        _log.Warn($"写入中断，已登记待清理残片：{rel}");
+    }
+
+    private void FlushPendingCleanup(BackendRuntime runtime)
+    {
+        HashSet<string>? pending;
+        lock (_sync)
+        {
+            if (!_pendingCleanup.TryGetValue(runtime.Id, out pending) || pending.Count == 0) return;
+            _pendingCleanup.Remove(runtime.Id);
+        }
+
+        foreach (var rel in pending)
+        {
+            var record = _index.TryGet(rel);
+            if (record != null && string.Equals(record.BackendId, runtime.Id, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            try
+            {
+                var physical = Combine(runtime.Root, rel);
+                if (File.Exists(physical)) File.Delete(physical);
+                _log.Info($"已清理残片：{physical}");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _log.Warn($"残片清理失败 {rel}：{ex.Message}");
+            }
+        }
+    }
+
+    // ---------- 删除与移动 ----------
+
+    public void Delete(string? dokanPath)
+    {
+        var resolved = Locate(dokanPath)
+                       ?? throw new PoolException(PoolError.NotFound, $"文件不存在：{dokanPath}");
+        var runtime = resolved.Backend;
+
+        if (runtime.Options.ReadOnly)
+            throw new PoolException(PoolError.AccessDenied, $"后端为只读：{runtime.Options.DisplayName}");
+        if (!runtime.Online)
+            throw new PoolException(PoolError.BackendOffline, $"文件所在后端离线：{runtime.Options.DisplayName}");
+
+        try
+        {
+            runtime.Engine.Invalidate(resolved.RelativePath);
+            if (File.Exists(resolved.PhysicalPath)) File.Delete(resolved.PhysicalPath);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new PoolException(PoolError.AccessDenied, ex.Message, ex);
+        }
+        catch (IOException ex)
+        {
+            throw new PoolException(PoolError.Io, ex.Message, ex);
+        }
+
+        _index.Remove(resolved.RelativePath);
+    }
+
+    public void Move(string? oldPath, string? newPath, bool replace)
+    {
+        var id = ToRelative(oldPath);
+        var target = ToRelative(newPath);
+        if (id.Length == 0 || target.Length == 0)
+            throw new PoolException(PoolError.InvalidPath, "路径为空。");
+
+        var resolved = Locate(oldPath)
+                       ?? throw new PoolException(PoolError.NotFound, $"文件不存在：{oldPath}");
+        var source = resolved.Backend;
+
+        if (source.Options.ReadOnly)
+            throw new PoolException(PoolError.AccessDenied, $"后端为只读：{source.Options.DisplayName}");
+        if (!source.Online)
+            throw new PoolException(PoolError.BackendOffline, $"文件所在后端离线：{source.Options.DisplayName}");
+
+        var existingTarget = _index.TryGet(target);
+        if (existingTarget != null)
+        {
+            if (!replace)
+                throw new PoolException(PoolError.AlreadyExists, $"目标已存在：{newPath}");
+
+            var occupied = RequireBackend(existingTarget.BackendId);
+            if (occupied.Options.ReadOnly)
+                throw new PoolException(PoolError.AccessDenied, $"目标后端为只读：{occupied.Options.DisplayName}");
+            if (!occupied.Online)
+                throw new PoolException(PoolError.BackendOffline, $"目标后端离线：{occupied.Options.DisplayName}");
+
+            try
+            {
+                occupied.Engine.Invalidate(target);
+                var occupiedPath = Combine(occupied.Root, target);
+                if (File.Exists(occupiedPath)) File.Delete(occupiedPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new PoolException(PoolError.Io, ex.Message, ex);
+            }
+            _index.Remove(target);
+        }
+
+        try
+        {
+            if (source.Options.ReadOnly)
+                throw new PoolException(PoolError.AccessDenied, $"后端为只读：{source.Options.DisplayName}");
+
+            EnsurePhysicalDirectory(source, target);
+            source.Engine.Invalidate(id);
+            source.Engine.Invalidate(target);
+            File.Move(resolved.PhysicalPath, Combine(source.Root, target));
+            _index.Rename(id, target);
+        }
+        catch (PoolException)
+        {
+            throw;
+        }
+        catch (IOException ex) when ((ex.HResult & 0xFFFF) == 183)
+        {
+            throw new PoolException(PoolError.AlreadyExists, $"目标已存在：{newPath}", ex);
+        }
+        catch (IOException ex)
+        {
+            throw new PoolException(PoolError.Io, ex.Message, ex);
+        }
+    }
+
+    /// <summary>
+    /// 目录改名。索引里的整棵子树一次性平移；物理文件在各自后端内移动。
+    /// 任一涉及后端只读或离线时整体拒绝，避免只搬了一半。
+    /// </summary>
+    public void MoveDirectory(string? oldPath, string? newPath, bool replace)
+    {
+        var id = ToRelative(oldPath);
+        var target = ToRelative(newPath);
+        if (id.Length == 0 || target.Length == 0)
+            throw new PoolException(PoolError.InvalidPath, "路径为空。");
+
+        if (!_index.ContainsDirectory(id))
+            throw new PoolException(PoolError.PathNotFound, $"目录不存在：{oldPath}");
+        if (string.Equals(id, target, StringComparison.OrdinalIgnoreCase) || PathValidator.IsUnder(target, id))
+            throw new PoolException(PoolError.InvalidPath, "不能把目录移动到自身内部。");
+
+        if (_index.ContainsDirectory(target) || _index.TryGet(target) != null)
+        {
+            if (!replace)
+                throw new PoolException(PoolError.AlreadyExists, $"目标已存在：{newPath}");
+            throw new PoolException(PoolError.AccessDenied, "不能覆盖已存在的目录。");
+        }
+
+        var groups = _index.FilesUnder(id)
+            .GroupBy(f => f.BackendId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        foreach (var group in groups)
+        {
+            var runtime = RequireBackend(group.Key);
+            if (runtime.Options.ReadOnly)
+                throw new PoolException(PoolError.AccessDenied, $"后端为只读：{runtime.Options.DisplayName}");
+            if (!runtime.Online)
+                throw new PoolException(PoolError.BackendOffline, $"后端离线：{runtime.Options.DisplayName}");
+        }
+
+        foreach (var group in groups)
+        {
+            var runtime = _backends[group.Key];
+            foreach (var file in group)
+            {
+                var newRel = target + file.RelativePath[id.Length..];
+                var from = Combine(runtime.Root, file.RelativePath);
+                var to = Combine(runtime.Root, newRel);
+                try
+                {
+                    var parent = Path.GetDirectoryName(to);
+                    if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent)) Directory.CreateDirectory(parent);
+                    runtime.Engine.Invalidate(file.RelativePath);
+                    runtime.Engine.Invalidate(newRel);
+                    if (File.Exists(from)) File.Move(from, to);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new PoolException(PoolError.Io, $"目录移动失败（{file.RelativePath}）：{ex.Message}", ex);
+                }
+            }
+        }
+
+        // 旧目录可能变成多层空壳，从最深处往上清，失败不影响语义。
+        foreach (var runtime in _backends.Values)
+        {
+            try
+            {
+                var physical = Combine(runtime.Root, id);
+                if (!Directory.Exists(physical)) continue;
+
+                var shells = Directory.EnumerateDirectories(physical, "*", SearchOption.AllDirectories)
+                    .OrderByDescending(d => d.Length)
+                    .ToList();
+
+                foreach (var shell in shells)
+                {
+                    if (!Directory.EnumerateFileSystemEntries(shell).Any()) Directory.Delete(shell);
+                }
+
+                if (!Directory.EnumerateFileSystemEntries(physical).Any()) Directory.Delete(physical);
+            }
+            catch
+            {
+                // 忽略
+            }
+        }
+
+        _index.RenameDirectory(id, target);
+    }
+
+    // ---------- 属性与空间 ----------
+
+    public (long Free, long Total) GetFreeSpace()
+    {
+        long free = 0, total = 0;
+        foreach (var id in _order)
+        {
+            var runtime = _backends[id];
+            if (runtime.TotalBytes <= 0) continue;
+            free += Math.Max(0, runtime.FreeBytes);
+            total += runtime.TotalBytes;
+        }
+        return (free, total);
+    }
+
+    public IReadOnlyList<BackendCandidate> SnapshotCandidates() =>
+        _order.Select(id =>
+        {
+            var runtime = _backends[id];
+            return new BackendCandidate(runtime.Id, runtime.Options.ReadOnly, runtime.Online,
+                runtime.FreeBytes, runtime.TotalBytes);
+        }).ToList();
+
+    public bool TryGetRecord(string? dokanPath, out FileRecord? record)
+    {
+        record = _index.TryGet(ToRelative(dokanPath));
+        return record != null;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _timer?.Dispose();
+        foreach (var runtime in _backends.Values) runtime.Engine.Dispose();
+        _index.Dispose();
+    }
+
+    /// <summary>查询卷剩余空间，支持 UNC 路径。</summary>
+    public static class VolumeInfo
+    {
+        public static (long Free, long Total) Query(string path)
+        {
+            if (!GetDiskFreeSpaceExW(path, out var available, out var total, out _))
+                return (0, 0);
+            return ((long)Math.Min(available, long.MaxValue), (long)Math.Min(total, long.MaxValue));
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool GetDiskFreeSpaceExW(string directoryName,
+            out ulong freeBytesAvailable, out ulong totalNumberOfBytes, out ulong totalNumberOfFreeBytes);
+    }
+}

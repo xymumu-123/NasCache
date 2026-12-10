@@ -52,7 +52,43 @@ function Read-AndHash([string]$path) {
 }
 
 function Get-Stats {
-    try { Get-Content (Join-Path $cache 'stats.json') -Raw | ConvertFrom-Json } catch { $null }
+    # 每个后端一份 stats.json，这里按后端子目录累加成池级读数。
+    $total = [pscustomobject]@{
+        NetworkReadBytes = [double]0
+        CachedBytes      = [double]0
+        CachedFiles      = [double]0
+        ReadBytes        = [double]0
+        ReadOps          = [double]0
+        RamReadOps       = [double]0
+        SsdReadOps       = [double]0
+        Opens            = [double]0
+        OpenHits         = [double]0
+        HitRate          = [double]0
+        OpenHitRate      = [double]0
+    }
+    try {
+        $rootPath = (Resolve-Path $cache -ErrorAction Stop).Path
+        $files = Get-ChildItem -Path $cache -Filter 'stats.json' -Recurse -ErrorAction SilentlyContinue |
+                 Where-Object { $_.DirectoryName -ne $rootPath }
+        foreach ($f in $files) {
+            $s = Get-Content $f.FullName -Raw | ConvertFrom-Json
+            $total.NetworkReadBytes += [double]$s.NetworkReadBytes
+            $total.CachedBytes += [double]$s.CachedBytes + [double]$s.ChunkCachedBytes
+            $total.CachedFiles += [double]$s.CachedFiles
+            $total.ReadBytes += [double]$s.ReadBytes
+            $total.ReadOps += [double]$s.ReadOps
+            $total.RamReadOps += [double]$s.RamReadOps
+            $total.SsdReadOps += [double]$s.SsdReadOps
+            $total.Opens += [double]$s.Opens
+            $total.OpenHits += [double]$s.OpenHits
+        }
+    }
+    catch {
+        # 尚未落盘时按 0 处理
+    }
+    if ($total.ReadOps -gt 0) { $total.HitRate = ($total.RamReadOps + $total.SsdReadOps) / $total.ReadOps }
+    if ($total.Opens -gt 0) { $total.OpenHitRate = $total.OpenHits / $total.Opens }
+    return $total
 }
 
 $proc = $null
@@ -70,7 +106,7 @@ try {
     }
     Write-Result "PASS: mounted $mount -> $backend"
 
-    $statsPath = Join-Path $cache 'stats.json'
+    $statsPath = Join-Path $cache 'b1\stats.json'
     $deadline = (Get-Date).AddSeconds(20)
     while (-not (Test-Path $statsPath) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
     Start-Sleep -Seconds 1

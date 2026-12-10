@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using DokanNet;
 using Microsoft.Win32;
 using NasCache.App;
@@ -16,21 +15,45 @@ public sealed class MainForm : Form
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "NasCache");
 
     private static readonly string ConfigPath = Path.Combine(DataDirectory, "ui-config.json");
+    private static readonly string PoolConfigPath = Path.Combine(DataDirectory, "ui-pool.json");
     private const string AutoStartTaskName = "NasCacheAccel";
 
-    private readonly ComboBox _cboSource = new();
+    // ---- 存储布局 ----
     private readonly ComboBox _cboMount = new();
+    private readonly ComboBox _cboPlacement = new();
+    private readonly NumericUpDown _numReserveGb = new();
+    private readonly ListView _lstBackends = new();
+    private readonly TextBox _txtBackendInput = new();
+
+    // ---- 缓存策略 ----
     private readonly TextBox _txtCacheDir = new();
     private readonly RadioButton _rdoSsdOnly = new();
     private readonly RadioButton _rdoRamSsd = new();
     private readonly NumericUpDown _numSsdGb = new();
     private readonly NumericUpDown _numRamMb = new();
     private readonly NumericUpDown _numMaxFileMb = new();
-    private readonly RadioButton _rdoReadWrite = new();
-    private readonly RadioButton _rdoReadOnly = new();
+    private readonly NumericUpDown _numRamMaxMb = new();
+    private readonly NumericUpDown _numBlockKb = new();
+    private readonly NumericUpDown _numPromoteHits = new();
+    private readonly NumericUpDown _numBackendConcurrency = new();
+    private readonly CheckBox _chkPrefetch = new();
+    private readonly Label _lblRatioHint = new();
+    private readonly Label _lblTierHint = new();
+    private readonly Panel _tierPanel = new();
+
+    // ---- 一致性 ----
+    private readonly CheckBox _chkValidateOnOpen = new();
+    private readonly NumericUpDown _numValidateTtl = new();
+    private readonly CheckBox _chkServeStale = new();
+
+    // ---- 程序与日志 ----
     private readonly CheckBox _chkMinimizeTray = new();
     private readonly CheckBox _chkAutoStart = new();
-    private readonly Label _lblRatioHint = new();
+    private readonly ComboBox _cboLogLevel = new();
+    private readonly TextBox _txtLogFile = new();
+    private readonly NumericUpDown _numStatsInterval = new();
+
+    // ---- 常驻状态区 ----
     private readonly Label _lblStatus = new();
     private readonly Label _lblHit = new();
     private readonly Label _lblRead = new();
@@ -44,19 +67,30 @@ public sealed class MainForm : Form
     private readonly Panel _chart = new();
     private readonly List<double> _hitHistory = new();
     private readonly TextBox _txtLog = new();
+
     private readonly Button _btnMount = new();
+    private readonly Button _btnApply = new();
+    private readonly Label _lblDirty = new();
     private readonly Button _btnUnmount = new();
     private readonly Button _btnWarm = new();
     private readonly Button _btnWarmCancel = new();
+    private readonly Button _btnRemoveBackend = new();
+    private readonly Button _btnToggleReadOnly = new();
+    private readonly Button _btnLogToggle = new();
     private readonly Timer _timer = new();
+
+    private TableLayoutPanel? _rootLayout;
+    private GroupBox? _logGroup;
+    private bool _logVisible;
     private NotifyIcon? _tray;
 
-    private CacheEngine? _engine;
+    private PoolRouter? _router;
     private Log? _log;
     private Dokan? _dokan;
     private DokanInstance? _instance;
-    private DokanFileSystem? _fileSystem;
-    private CacheOptions? _activeOptions;
+    private AggregateFileSystem? _fileSystem;
+    private PoolOptions? _activePool;
+    private PoolOptions _pool = new();
     private CacheOptions _options = new();
     private CancellationTokenSource? _warmCts;
     private UiPrefs _prefs = new();
@@ -65,12 +99,20 @@ public sealed class MainForm : Form
     private bool _loading;
     private bool _closing;
 
+    /// <summary>已保存/已应用的配置快照，用来判断界面上是否有未应用的改动。</summary>
+    private string? _appliedSnapshot;
+    private bool _snapshotReady;
+    private bool _hasPendingChanges;
+    private string _titleBase = "NasCache - 多路径聚合缓存加速";
+    private Font? _fontBold;
+
     public MainForm(bool autoStart = false)
     {
         _autoStart = autoStart;
         _prefs = UiPrefs.Load();
         BuildUi();
         LoadSettings();
+        MarkApplied();
         UpdateStatus();
         UpdateButtons();
         SetupTray();
@@ -81,156 +123,710 @@ public sealed class MainForm : Form
         _timer.Start();
     }
 
-    // ---------------- UI ----------------
+    // ================= UI 骨架 =================
 
     private void BuildUi()
     {
-        Text = "NasCache - 慢速目录缓存加速";
+        Text = "NasCache - 多路径聚合缓存加速";
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(980, 940);
-        MinimumSize = new Size(900, 860);
+        ClientSize = new Size(920, 780);
+        MinimumSize = new Size(880, 720);
         Font = new Font("Microsoft YaHei UI", 9F);
         AutoScaleMode = AutoScaleMode.Dpi;
+        _titleBase = Text;
+        _fontBold = new Font(Font, FontStyle.Bold);
 
-        // 加速设置：每行用 FlowLayoutPanel 顺序排列，避免文字变长后与下一个控件重叠
-        var settings = new GroupBox
+        _rootLayout = new TableLayoutPanel
         {
-            Text = "加速设置",
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            Padding = new Padding(10, 8, 10, 4),
+            Margin = Padding.Empty,
+        };
+        _rootLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        _rootLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _rootLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        _rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0F));
+
+        _logGroup = BuildLogGroup();
+        _logGroup.Visible = false;
+
+        _rootLayout.Controls.Add(BuildStatusGroup(), 0, 0);
+        _rootLayout.Controls.Add(BuildTabs(), 0, 1);
+        _rootLayout.Controls.Add(_logGroup, 0, 2);
+
+        Controls.Add(_rootLayout);
+        Controls.Add(BuildButtonBar());
+
+        HookDirtyTracking(_rootLayout);
+
+        FormClosing += OnFormClosing;
+        SystemEvents.SessionEnding += (_, _) => _exitRequested = true;
+    }
+
+    /// <summary>顶部常驻区：状态 + 指标 + SSD 占用条 + 命中率曲线。任何 Tab 下都可见。</summary>
+    private GroupBox BuildStatusGroup()
+    {
+        var group = new GroupBox
+        {
+            Text = "缓存状态",
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(10, 4, 10, 10),
+            Padding = new Padding(12, 2, 12, 8),
+            Margin = new Padding(0, 0, 0, 6),
         };
 
-        var settingsRows = new TableLayoutPanel
+        _lblStatus.Text = "状态：未挂载";
+        _lblStatus.Font = new Font(Font, FontStyle.Bold);
+        _lblStatus.AutoSize = true;
+        _lblStatus.Margin = new Padding(0, 2, 0, 2);
+
+        var metrics = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            Margin = Padding.Empty,
+            Dock = DockStyle.Fill,
+        };
+
+        foreach (var label in new[]
+                 {
+                     _lblHit, _lblRead, _lblNet, _lblEvict,
+                     _lblSsd, _lblRam, _lblFiles, _lblOpenHit,
+                 })
+        {
+            label.AutoSize = true;
+            label.Margin = new Padding(0, 2, 20, 2);
+            metrics.Controls.Add(label);
+        }
+
+        _barSsd.Height = 12;
+        _barSsd.Dock = DockStyle.Fill;
+        _barSsd.Margin = new Padding(0, 6, 0, 6);
+
+        _chart.Dock = DockStyle.Fill;
+        _chart.Margin = Padding.Empty;
+        _chart.BackColor = Color.White;
+        _chart.BorderStyle = BorderStyle.FixedSingle;
+        _chart.Paint += DrawHitChart;
+
+        var layout = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 10,
+            RowCount = 4,
             Margin = Padding.Empty,
         };
-        settingsRows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        for (var i = 0; i < 10; i++) settingsRows.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26F));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 88F));
 
-        _cboSource.DropDownStyle = ComboBoxStyle.DropDown;
-        _cboSource.Width = 360;
+        layout.Controls.Add(_lblStatus, 0, 0);
+        layout.Controls.Add(metrics, 0, 1);
+        layout.Controls.Add(_barSsd, 0, 2);
+        layout.Controls.Add(_chart, 0, 3);
+
+        group.Controls.Add(layout);
+        return group;
+    }
+
+    private TabControl BuildTabs()
+    {
+        var tabs = new TabControl
+        {
+            Dock = DockStyle.Fill,
+            Padding = new Point(14, 5),
+            Margin = Padding.Empty,
+        };
+        tabs.TabPages.Add(BuildStoragePage());
+        tabs.TabPages.Add(BuildCachePage());
+        tabs.TabPages.Add(BuildConsistencyPage());
+        tabs.TabPages.Add(BuildProgramPage());
+        return tabs;
+    }
+
+    private GroupBox BuildLogGroup()
+    {
+        var group = new GroupBox
+        {
+            Text = "运行日志",
+            Dock = DockStyle.Fill,
+            Padding = new Padding(8, 2, 8, 6),
+            Margin = new Padding(0, 6, 0, 0),
+        };
+
+        _txtLog.Dock = DockStyle.Fill;
+        _txtLog.Multiline = true;
+        _txtLog.ReadOnly = true;
+        _txtLog.ScrollBars = ScrollBars.Vertical;
+        _txtLog.Font = new Font("Consolas", 9F);
+        _txtLog.BackColor = Color.White;
+        _txtLog.BorderStyle = BorderStyle.None;
+        group.Controls.Add(_txtLog);
+        return group;
+    }
+
+    private Control BuildButtonBar()
+    {
+        var bar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 52,
+            FlowDirection = FlowDirection.RightToLeft,
+            Padding = new Padding(12, 10, 12, 10),
+            WrapContents = false,
+        };
+
+        _btnMount.Text = "挂载";
+        _btnMount.Size = new Size(110, 32);
+        _btnMount.Click += (_, _) => MountOrRemount();
+        bar.Controls.Add(_btnMount);
+
+        _btnApply.Text = "应用设置";
+        _btnApply.Size = new Size(100, 32);
+        _btnApply.Enabled = false;
+        _btnApply.Click += (_, _) => ApplyChanges();
+        var tips = new ToolTip();
+        tips.SetToolTip(_btnApply, "把界面上的设置保存到配置并让它生效；已挂载时会询问是否重新挂载。");
+        bar.Controls.Add(_btnApply);
+
+        _btnUnmount.Text = "卸载";
+        _btnUnmount.Size = new Size(84, 32);
+        _btnUnmount.Click += (_, _) => UnmountByUser();
+        bar.Controls.Add(_btnUnmount);
+
+        var btnPurge = new Button { Text = "清空缓存", Size = new Size(96, 32) };
+        btnPurge.Click += (_, _) => PurgeCache();
+        bar.Controls.Add(btnPurge);
+
+        _btnWarm.Text = "预热目录...";
+        _btnWarm.Size = new Size(116, 32);
+        _btnWarm.Click += (_, _) => WarmDirectory();
+        bar.Controls.Add(_btnWarm);
+
+        _btnWarmCancel.Text = "停止预热";
+        _btnWarmCancel.Size = new Size(88, 32);
+        _btnWarmCancel.Visible = false;
+        _btnWarmCancel.Click += (_, _) => _warmCts?.Cancel();
+        bar.Controls.Add(_btnWarmCancel);
+
+        _btnLogToggle.Text = "显示日志";
+        _btnLogToggle.Size = new Size(96, 32);
+        _btnLogToggle.Click += (_, _) => ToggleLogPanel();
+        bar.Controls.Add(_btnLogToggle);
+
+        _lblDirty.AutoSize = true;
+        _lblDirty.Text = "设置已应用";
+        _lblDirty.ForeColor = Color.FromArgb(110, 110, 110);
+        _lblDirty.Margin = new Padding(0, 8, 16, 0);
+        bar.Controls.Add(_lblDirty);
+
+        return bar;
+    }
+
+    private void ToggleLogPanel()
+    {
+        if (_rootLayout == null || _logGroup == null) return;
+
+        _logVisible = !_logVisible;
+        _logGroup.Visible = _logVisible;
+        _rootLayout.RowStyles[2].Height = _logVisible ? 154F : 0F;
+        _btnLogToggle.Text = _logVisible ? "隐藏日志" : "显示日志";
+
+        if (_logVisible)
+        {
+            _txtLog.SelectionStart = _txtLog.TextLength;
+            _txtLog.ScrollToCaret();
+        }
+    }
+
+    // ================= Tab 一：存储布局 =================
+
+    private TabPage BuildStoragePage()
+    {
+        var page = new TabPage("存储布局") { AutoScroll = true, Padding = new Padding(0) };
+        var grid = CreateGrid();
+
         _cboMount.DropDownStyle = ComboBoxStyle.DropDown;
-        _cboMount.Width = 90;
+        _cboMount.Width = 96;
+        AddRow(grid, "挂载盘符：", WithHint(_cboMount, "程序访问这个盘符时才会走缓存"),
+            "挂载后所有程序在这个盘里看到的是多个后端合并后的内容。");
 
-        var btnRefresh = new Button { Text = "刷新", Size = new Size(64, 27) };
-        btnRefresh.Click += (_, _) => RefreshSources(ResolveBackendPath(_cboSource.Text));
+        AddRow(grid, "后端目录：", BuildBackendPanel(),
+            "按列表顺序填充；本地磁盘、移动硬盘、网络共享可以混合添加。网络与 USB 默认只读。",
+            height: 190);
 
-        var btnBrowseSource = new Button { Text = "浏览...", Size = new Size(64, 27) };
-        btnBrowseSource.Click += (_, _) => BrowseSource();
+        _cboPlacement.DropDownStyle = ComboBoxStyle.DropDownList;
+        _cboPlacement.Width = 240;
+        _cboPlacement.Items.Add("顺序填充（填满当前后端再用下一个）");
+        _cboPlacement.Items.Add("选剩余空间最多（按字节均衡）");
+        _cboPlacement.SelectedIndex = 0;
+        _cboPlacement.SelectedIndexChanged += (_, _) =>
+        {
+            if (_loading) return;
+            _pool.Placement = _cboPlacement.SelectedIndex == 1
+                ? PlacementPolicy.MostFree
+                : PlacementPolicy.Sequential;
+            SavePool();
+        };
+        AddRow(grid, "放置策略：", _cboPlacement,
+            "只决定新建文件落在哪个后端；文件一旦落地就不再迁移。");
 
-        var btnOpenTarget = new Button { Text = "打开", Size = new Size(64, 27) };
-        btnOpenTarget.Click += (_, _) => OpenPath(ResolveBackendPath(_cboSource.Text));
+        _numReserveGb.Width = 90;
+        _numReserveGb.Minimum = 0;
+        _numReserveGb.Maximum = 100000;
+        _numReserveGb.Increment = 1;
+        _numReserveGb.Value = 0;
+        _numReserveGb.ValueChanged += (_, _) =>
+        {
+            if (_loading) return;
+            _pool.ReserveBytes = _numReserveGb.Value > 0
+                ? (long)(_numReserveGb.Value * 1024m * 1024m * 1024m)
+                : null;
+            SavePool();
+        };
+        AddRow(grid, "每后端预留：",
+            WithHint(WithUnit(_numReserveGb, "GB"), "0 = 自动按 max(10GB, 1%)"),
+            "后端剩余空间低于预留值时不再写入新文件，避免写到一半磁盘已满。");
+
+        page.Controls.Add(grid);
+        return page;
+    }
+
+    /// <summary>后端列表 + 右侧操作按钮。</summary>
+    private Control BuildBackendPanel()
+    {
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = Padding.Empty,
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 158F));
+
+        _lstBackends.View = View.Details;
+        _lstBackends.FullRowSelect = true;
+        _lstBackends.GridLines = true;
+        _lstBackends.MultiSelect = false;
+        _lstBackends.HideSelection = false;
+        _lstBackends.Dock = DockStyle.Fill;
+        _lstBackends.Margin = new Padding(0, 2, 8, 2);
+        _lstBackends.Columns.Add("路径", 340);
+        _lstBackends.Columns.Add("类型", 76);
+        _lstBackends.Columns.Add("模式", 56);
+        _lstBackends.Columns.Add("可用 / 总量", 168);
+        _lstBackends.SelectedIndexChanged += (_, _) => UpdateButtons();
+        _lstBackends.DoubleClick += (_, _) => ToggleSelectedReadOnly();
+
+        var side = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            Margin = Padding.Empty,
+        };
+
+        _txtBackendInput.Width = 146;
+        _txtBackendInput.Margin = new Padding(0, 2, 0, 4);
+        _txtBackendInput.PlaceholderText = @"D:\Games 或 \\NAS\Share";
+
+        var btnAdd = new Button { Text = "添加目录...", Size = new Size(146, 27), Margin = new Padding(0, 0, 0, 4) };
+        btnAdd.Click += (_, _) => AddBackendInteractive();
+
+        var btnAddTyped = new Button { Text = "添加输入的路径", Size = new Size(146, 27), Margin = new Padding(0, 0, 0, 4) };
+        btnAddTyped.Click += (_, _) => AddBackendFromText();
+
+        _btnRemoveBackend.Text = "移除选中";
+        _btnRemoveBackend.Size = new Size(146, 27);
+        _btnRemoveBackend.Margin = new Padding(0, 0, 0, 4);
+        _btnRemoveBackend.Click += (_, _) => RemoveSelectedBackend();
+
+        _btnToggleReadOnly.Text = "切换只读/读写";
+        _btnToggleReadOnly.Size = new Size(146, 27);
+        _btnToggleReadOnly.Margin = new Padding(0, 0, 0, 4);
+        _btnToggleReadOnly.Click += (_, _) => ToggleSelectedReadOnly();
+
+        var btnUp = new Button { Text = "上移", Size = new Size(70, 26), Margin = new Padding(0, 0, 4, 0) };
+        btnUp.Click += (_, _) => MoveSelected(-1);
+        var btnDown = new Button { Text = "下移", Size = new Size(70, 26), Margin = new Padding(0, 0, 0, 0) };
+        btnDown.Click += (_, _) => MoveSelected(1);
+        var orderRow = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.LeftToRight,
+            AutoSize = true,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, 0),
+        };
+        orderRow.Controls.Add(btnUp);
+        orderRow.Controls.Add(btnDown);
+
+        side.Controls.Add(_txtBackendInput);
+        side.Controls.Add(btnAdd);
+        side.Controls.Add(btnAddTyped);
+        side.Controls.Add(_btnRemoveBackend);
+        side.Controls.Add(_btnToggleReadOnly);
+        side.Controls.Add(orderRow);
+
+        layout.Controls.Add(_lstBackends, 0, 0);
+        layout.Controls.Add(side, 1, 0);
+        return layout;
+    }
+
+    // ================= Tab 二：缓存策略 =================
+
+    private TabPage BuildCachePage()
+    {
+        var page = new TabPage("缓存策略") { AutoScroll = true, Padding = new Padding(0) };
+        var grid = CreateGrid();
 
         var btnBrowseCache = new Button { Text = "选择...", Size = new Size(64, 27) };
         btnBrowseCache.Click += (_, _) => BrowseCacheDirectory();
-
-        var btnAdvanced = new Button { Text = "高级设置...", Size = new Size(96, 27) };
-        btnAdvanced.Click += (_, _) => OpenAdvancedSettings();
+        _txtCacheDir.Width = 420;
+        AddRow(grid, "SSD 缓存目录：", FlowRow(_txtCacheDir, btnBrowseCache),
+            "必须放在本地磁盘，建议 SSD。多个后端共用这一个目录，各自分文件夹。");
 
         _rdoSsdOnly.Text = "只用 SSD（二级）";
         _rdoSsdOnly.AutoSize = true;
-        _rdoSsdOnly.Checked = false;
-
         _rdoRamSsd.Text = "内存（一级）+ SSD（二级）";
         _rdoRamSsd.AutoSize = true;
         _rdoRamSsd.Checked = true;
+        AddRow(grid, "缓存层级：", FlowRow(_rdoSsdOnly, _rdoRamSsd),
+            "内存层命中最快但断电即失；SSD 层重启后仍然保留。");
 
-        _numSsdGb.Width = 70;
+        _numSsdGb.Width = 80;
         _numSsdGb.Minimum = 1;
         _numSsdGb.Maximum = 10000;
         _numSsdGb.Value = 5;
-
-        _numRamMb.Width = 90;
+        _numRamMb.Width = 92;
         _numRamMb.Minimum = 0;
         _numRamMb.Maximum = 262144;
         _numRamMb.Increment = 256;
         _numRamMb.Value = 1024;
+        AddRow(grid, "容量上限：",
+            FlowRow(NewLabel("SSD"), _numSsdGb, NewLabel("GB"),
+                Spacer(20), NewLabel("内存"), _numRamMb, NewLabel("MB")),
+            "只是缓存占用上限，超过后按最近最少使用淘汰，不会影响后端原始数据。");
 
-        _numMaxFileMb.Width = 90;
+        _lblRatioHint.AutoSize = true;
+        _lblRatioHint.ForeColor = Color.Gray;
+        AddRow(grid, "", _lblRatioHint);
+
+        // ---- 文件分档：两个阈值必须放在一起，否则用户看不到彼此的约束关系 ----
+        _tierPanel.Dock = DockStyle.Fill;
+        _tierPanel.Height = 76;
+        _tierPanel.BackColor = Color.White;
+        _tierPanel.Margin = new Padding(0, 2, 0, 0);
+        _tierPanel.Paint += DrawTierBar;
+        AddSpanRow(grid, _tierPanel, 76);
+
+        _numMaxFileMb.Width = 92;
         _numMaxFileMb.Minimum = 0;
         _numMaxFileMb.Maximum = 262144;
         _numMaxFileMb.Increment = 16;
         _numMaxFileMb.Value = 64;
+        _numMaxFileMb.ValueChanged += (_, _) => UpdateTierHint();
 
-        _rdoReadWrite.Text = "读写";
-        _rdoReadWrite.AutoSize = true;
-        _rdoReadWrite.Checked = true;
+        _numRamMaxMb.Width = 92;
+        _numRamMaxMb.Minimum = 0;
+        _numRamMaxMb.Maximum = 262144;
+        _numRamMaxMb.Increment = 16;
+        _numRamMaxMb.Value = 16;
+        _numRamMaxMb.ValueChanged += (_, _) => UpdateTierHint();
 
-        _rdoReadOnly.Text = "只读";
-        _rdoReadOnly.AutoSize = true;
+        AddRow(grid, "整文件缓存上限：", WithUnit(_numMaxFileMb, "MB"),
+            "不超过这个大小的文件整份缓存；超过则改用大文件块缓存。0 = 不限。");
+        AddRow(grid, "进内存的文件上限：", WithUnit(_numRamMaxMb, "MB"),
+            "不超过这个大小的文件进内存 + SSD；介于两者之间的只进 SSD，不进内存。0 = 不进内存。");
+
+        _lblTierHint.AutoSize = true;
+        _lblTierHint.ForeColor = Color.Gray;
+        _lblTierHint.MaximumSize = new Size(820, 0);
+        AddSpanRow(grid, _lblTierHint, 0);
+
+        _numBlockKb.Width = 92;
+        _numBlockKb.Minimum = 64;
+        _numBlockKb.Maximum = 8192;
+        _numBlockKb.Increment = 64;
+        _numBlockKb.Value = 1024;
+        _numBlockKb.ValueChanged += (_, _) => UpdateTierHint();
+        AddRow(grid, "大文件块大小：", WithUnit(_numBlockKb, "KB"),
+            "超过整文件缓存上限的文件按这个粒度分块缓存。改动后旧块缓存会失效。");
+
+        _numPromoteHits.Width = 92;
+        _numPromoteHits.Minimum = 0;
+        _numPromoteHits.Maximum = 100;
+        _numPromoteHits.Increment = 1;
+        _numPromoteHits.Value = 3;
+        AddRow(grid, "热块进内存阈值：", WithUnit(_numPromoteHits, "次"),
+            "同一个块在 SSD 上被命中这么多次后复制进内存。0 = 热块不进内存。");
+
+        _numBackendConcurrency.Width = 92;
+        _numBackendConcurrency.Minimum = 1;
+        _numBackendConcurrency.Maximum = 32;
+        _numBackendConcurrency.Increment = 1;
+        _numBackendConcurrency.Value = 4;
+        AddRow(grid, "后端并发回源：", _numBackendConcurrency,
+            "越大从后端拉取越快，但后端压力也越高。网络后端建议 2–4。");
+
+        _chkPrefetch.Text = "后台补全小文件缓存";
+        _chkPrefetch.AutoSize = true;
+        var advice = NewLabel("强烈建议保持开启", Color.FromArgb(0, 102, 204));
+        advice.Font = new Font(Font, FontStyle.Bold);
+        AddRow(grid, "小文件填充：", FlowRow(_chkPrefetch, advice),
+            "开启后首次打开即后台缓存整份文件；关闭后只有读到哪缓存到哪，小文件缓存基本失效。");
+
+        page.Controls.Add(grid);
+
+        _rdoSsdOnly.CheckedChanged += (_, _) => OnCacheModeChanged();
+        _rdoRamSsd.CheckedChanged += (_, _) => OnCacheModeChanged();
+        _numSsdGb.ValueChanged += (_, _) => UpdateRatioHint();
+        _numRamMb.ValueChanged += (_, _) => UpdateRatioHint();
+
+        return page;
+    }
+
+    private void OnCacheModeChanged()
+    {
+        _numRamMb.Enabled = _rdoRamSsd.Checked;
+        UpdateRatioHint();
+        UpdateTierHint();
+    }
+
+    /// <summary>按内存/SSD 上限给出容量比例提示（建议 SSD ≥ 内存 × 5）。</summary>
+    private void UpdateRatioHint()
+    {
+        if (!_rdoRamSsd.Checked)
+        {
+            _lblRatioHint.Text = "提示：只用 SSD 时建议不低于 5GB。";
+            _lblRatioHint.ForeColor = Color.Gray;
+            return;
+        }
+
+        var ramMb = (double)_numRamMb.Value;
+        var ssdMb = (double)_numSsdGb.Value * 1024d;
+        if (ramMb <= 0)
+        {
+            _lblRatioHint.Text = "提示：内存上限为 0，实际只使用 SSD。";
+            _lblRatioHint.ForeColor = Color.Gray;
+            return;
+        }
+
+        var ratio = ssdMb / ramMb;
+        if (ratio < 5)
+        {
+            _lblRatioHint.Text = $"提示：建议 SSD ≥ 内存 × 5（当前约 1:{ratio:0.#}）。";
+            _lblRatioHint.ForeColor = Color.FromArgb(196, 96, 0);
+        }
+        else
+        {
+            _lblRatioHint.Text = $"提示：内存 : SSD ≈ 1:{ratio:0.#}，比例合理（建议 ≥ 1:5）。";
+            _lblRatioHint.ForeColor = Color.Gray;
+        }
+    }
+
+    /// <summary>把两个阈值的关系说成人话；两者相等时明确警告中间档不存在。</summary>
+    private void UpdateTierHint()
+    {
+        var ram = (int)_numRamMaxMb.Value;
+        var file = (int)_numMaxFileMb.Value;
+
+        string text;
+        var warn = false;
+
+        if (ram <= 0 && file <= 0)
+        {
+            text = "所有文件都整份缓存进 SSD，不进内存，也不做块缓存。";
+        }
+        else if (ram <= 0)
+        {
+            text = $"≤ {file}MB 的文件整份进 SSD（不进内存）；更大的文件改用大文件块缓存。";
+        }
+        else if (file <= 0)
+        {
+            text = $"≤ {ram}MB 的文件进内存 + SSD；更大的文件整份进 SSD，不进内存。";
+        }
+        else if (file <= ram)
+        {
+            text = $"注意：进内存上限（{ram}MB）不小于整文件缓存上限（{file}MB），「只进 SSD」这一档不存在。";
+            warn = true;
+        }
+        else
+        {
+            text = $"≤ {ram}MB 进内存 + SSD　·　{ram}–{file}MB 只进 SSD　·　> {file}MB 走大文件块缓存";
+        }
+
+        _lblTierHint.Text = text;
+        _lblTierHint.ForeColor = warn ? Color.FromArgb(196, 96, 0) : Color.Gray;
+        _tierPanel.Invalidate();
+    }
+
+    /// <summary>文件分档可视化：横轴按对数刻度（1MB–10GB），让默认值也看得见。</summary>
+    private void DrawTierBar(object? sender, PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+
+        var back = _tierPanel.BackColor;
+        g.Clear(back == Color.Transparent ? Color.White : back);
+
+        var left = 10F;
+        var right = Math.Max(left + 60F, _tierPanel.Width - 14F);
+        var width = right - left;
+        const float barTop = 24F;
+        const float barHeight = 20F;
+
+        const double maxLog = 4.0103d; // 10240MB ≈ 10GB
+        float X(double mb) => left + (float)(Math.Log10(Math.Max(mb, 1d)) / maxLog * width);
+
+        var ramMb = (double)_numRamMaxMb.Value;
+        var fileMb = (double)_numMaxFileMb.Value;
+        var fileUnbounded = fileMb <= 0;
+
+        var x0 = left;
+        var x1 = ramMb > 0 ? X(ramMb) : left;
+        var x2 = fileUnbounded ? right : X(fileMb);
+        x1 = Math.Clamp(x1, left, right);
+        x2 = Math.Clamp(x2, x1, right);
+
+        using var ramBrush = new SolidBrush(Color.FromArgb(76, 175, 80));
+        using var ssdBrush = new SolidBrush(Color.FromArgb(33, 150, 243));
+        using var chunkBrush = new SolidBrush(Color.FromArgb(176, 176, 176));
+        using var borderPen = new Pen(Color.FromArgb(198, 198, 198));
+        using var whitePen = new Pen(Color.White, 1.6F);
+        using var font = new Font("Microsoft YaHei UI", 8F);
+        using var textBrush = new SolidBrush(Color.FromArgb(72, 72, 72));
+
+        if (x1 > x0) g.FillRectangle(ramBrush, x0, barTop, x1 - x0, barHeight);
+        if (x2 > x1) g.FillRectangle(ssdBrush, x1, barTop, x2 - x1, barHeight);
+        if (right > x2) g.FillRectangle(chunkBrush, x2, barTop, right - x2, barHeight);
+        g.DrawRectangle(borderPen, left, barTop, width, barHeight);
+
+        var ticks = new (double Mb, string Text)[]
+        {
+            (1, "1MB"), (10, "10MB"), (100, "100MB"), (1024, "1GB"), (10240, "10GB"),
+        };
+        foreach (var (mb, label) in ticks)
+        {
+            var x = X(mb);
+            g.DrawLine(borderPen, x, barTop + barHeight, x, barTop + barHeight + 3);
+            var size = g.MeasureString(label, font);
+            var tx = Math.Clamp(x - size.Width / 2F, left, right - size.Width);
+            g.DrawString(label, font, textBrush, tx, barTop + barHeight + 4);
+        }
+
+        DrawTierMarker(g, x1, ramMb > 0 ? $"{ramMb:0}MB" : null, left, right, barTop, barHeight, whitePen, font, textBrush);
+        DrawTierMarker(g, x2, fileUnbounded ? null : $"{fileMb:0}MB", left, right, barTop, barHeight, whitePen, font, textBrush);
+
+        // 图例
+        var legendY = barTop + barHeight + 18;
+        DrawLegend(g, left, legendY, ramBrush, "内存 + SSD", font, textBrush);
+        DrawLegend(g, left + 118, legendY, ssdBrush, "只进 SSD", font, textBrush);
+        DrawLegend(g, left + 216, legendY, chunkBrush, "大文件块缓存", font, textBrush);
+    }
+
+    private static void DrawTierMarker(Graphics g, float x, string? text, float left, float right,
+        float barTop, float barHeight, Pen pen, Font font, Brush brush)
+    {
+        if (text == null || x <= left + 1 || x >= right - 1) return;
+
+        g.DrawLine(pen, x, barTop, x, barTop + barHeight);
+        var size = g.MeasureString(text, font);
+        var tx = Math.Clamp(x - size.Width / 2F, left, right - size.Width);
+        g.DrawString(text, font, brush, tx, 2);
+    }
+
+    private static void DrawLegend(Graphics g, float x, float y, Brush fill, string text, Font font, Brush brush)
+    {
+        g.FillRectangle(fill, x, y + 2, 10, 10);
+        g.DrawString(text, font, brush, x + 14, y - 1);
+    }
+
+    // ================= Tab 三：一致性 =================
+
+    private TabPage BuildConsistencyPage()
+    {
+        var page = new TabPage("一致性") { AutoScroll = true, Padding = new Padding(0) };
+        var grid = CreateGrid();
+
+        _chkValidateOnOpen.Text = "打开文件时校验后端是否已变化";
+        _chkValidateOnOpen.AutoSize = true;
+        AddRow(grid, "版本校验：", _chkValidateOnOpen,
+            "通过文件大小与最后修改时间判断；发现变化会丢弃该文件的所有本地缓存后重新拉取。");
+
+        _numValidateTtl.Width = 92;
+        _numValidateTtl.Minimum = 0;
+        _numValidateTtl.Maximum = 86400;
+        _numValidateTtl.Increment = 10;
+        _numValidateTtl.Value = 60;
+        AddRow(grid, "校验结果复用：", WithUnit(_numValidateTtl, "秒"),
+            "在这么多秒内不重复校验同一文件，降低后端元数据开销。0 = 每次都校验。");
+
+        _chkServeStale.Text = "后端暂时不可达时继续使用已有缓存";
+        _chkServeStale.AutoSize = true;
+        AddRow(grid, "离线读取：", _chkServeStale,
+            "只影响读取。写入在任何情况下都不会落到不可达的后端，会直接报错。");
+
+        page.Controls.Add(grid);
+        return page;
+    }
+
+    // ================= Tab 四：程序与日志 =================
+
+    private TabPage BuildProgramPage()
+    {
+        var page = new TabPage("程序与日志") { AutoScroll = true, Padding = new Padding(0) };
+        var grid = CreateGrid();
 
         _chkMinimizeTray.Text = "关闭窗口时最小化到托盘";
         _chkMinimizeTray.AutoSize = true;
-
         _chkAutoStart.Text = "开机自启（登录后自动挂载）";
         _chkAutoStart.AutoSize = true;
+        AddRow(grid, "程序选项：", FlowRow(_chkMinimizeTray, _chkAutoStart));
 
-        settingsRows.Controls.Add(NewRow(
-            NewLabel("后端目录："),
-            _cboSource,
-            btnRefresh,
-            btnBrowseSource,
-            btnOpenTarget), 0, 0);
+        _cboLogLevel.DropDownStyle = ComboBoxStyle.DropDownList;
+        _cboLogLevel.Items.AddRange(new object[] { "Debug", "Info", "Warn", "Error" });
+        _cboLogLevel.Width = 140;
+        _cboLogLevel.SelectedIndex = 1;
+        AddRow(grid, "日志级别：", _cboLogLevel,
+            "Debug 会记录每个文件的缓存决策，排查问题时才需要打开。");
 
-        settingsRows.Controls.Add(NewRow(
-            NewLabel("挂载盘符："),
-            _cboMount,
-            NewLabel("（程序通过该盘符访问才走缓存）", Color.Gray)), 0, 1);
+        _txtLogFile.Width = 360;
+        var btnBrowseLog = new Button { Text = "浏览...", Size = new Size(64, 27) };
+        btnBrowseLog.Click += (_, _) => BrowseLogFile();
+        AddRow(grid, "日志文件：", FlowRow(_txtLogFile, btnBrowseLog),
+            "留空则写入缓存目录下的 logs\\nascache.log。");
 
-        settingsRows.Controls.Add(NewRow(
-            NewLabel("SSD 缓存目录："),
-            _txtCacheDir,
-            btnBrowseCache), 0, 2);
+        _numStatsInterval.Width = 92;
+        _numStatsInterval.Minimum = 1;
+        _numStatsInterval.Maximum = 3600;
+        _numStatsInterval.Increment = 1;
+        _numStatsInterval.Value = 10;
+        AddRow(grid, "统计刷新：", WithUnit(_numStatsInterval, "秒"),
+            "统计信息落盘与 CLI 控制台输出的间隔。");
 
-        settingsRows.Controls.Add(NewRow(
-            NewLabel("缓存模式："),
-            _rdoSsdOnly,
-            _rdoRamSsd), 0, 3);
-
-        _lblRatioHint.AutoSize = true;
-        _lblRatioHint.ForeColor = Color.Gray;
-        _lblRatioHint.Margin = new Padding(0, 2, 10, 2);
-
-        settingsRows.Controls.Add(NewRow(
-            NewLabel("SSD 上限："),
-            _numSsdGb,
-            NewLabel("GB"),
-            NewLabel("内存上限："),
-            _numRamMb,
-            NewLabel("MB")), 0, 4);
-
-        settingsRows.Controls.Add(NewRow(_lblRatioHint), 0, 5);
-
-        settingsRows.Controls.Add(NewRow(
-            NewLabel("访问模式："),
-            _rdoReadWrite,
-            _rdoReadOnly,
-            NewLabel("只读时拒绝写入后端目录", Color.Gray)), 0, 6);
-
-        settingsRows.Controls.Add(NewRow(
-            NewLabel("单文件上限："),
-            _numMaxFileMb,
-            NewLabel("MB（0 = 不限，超过改走大文件块缓存）", Color.Gray)), 0, 7);
-
-        settingsRows.Controls.Add(NewRow(
-            NewLabel("程序选项："),
-            _chkMinimizeTray,
-            _chkAutoStart), 0, 8);
-
-        settingsRows.Controls.Add(NewRow(
-            NewLabel("高级配置："),
-            btnAdvanced), 0, 9);
-
-        settings.Controls.Add(settingsRows);
-
-        _txtCacheDir.Width = 500;
+        var btnImport = new Button { Text = "从 CLI 配置导入...", Size = new Size(150, 30) };
+        btnImport.Click += (_, _) => ImportConfig();
+        var btnExport = new Button { Text = "导出为 CLI 配置...", Size = new Size(150, 30) };
+        btnExport.Click += (_, _) => ExportConfig();
+        var btnOpenLog = new Button { Text = "打开日志", Size = new Size(96, 30) };
+        btnOpenLog.Click += (_, _) => OpenLog();
+        var btnOpenCache = new Button { Text = "打开缓存目录", Size = new Size(116, 30) };
+        btnOpenCache.Click += (_, _) => OpenPath(_txtCacheDir.Text.Trim());
+        var btnReset = new Button { Text = "恢复默认值", Size = new Size(110, 30) };
+        btnReset.Click += (_, _) => ResetToDefaults();
+        AddRow(grid, "配置管理：", FlowRow(btnImport, btnExport),
+            "导入只读取缓存参数，不会改动后端列表和放置策略。");
+        AddRow(grid, "工具：", FlowRow(btnOpenLog, btnOpenCache, btnReset));
 
         _chkMinimizeTray.CheckedChanged += (_, _) =>
         {
@@ -258,207 +854,145 @@ public sealed class MainForm : Form
                 : "已关闭开机自启");
         };
 
-        _rdoSsdOnly.CheckedChanged += (_, _) =>
-        {
-            _numRamMb.Enabled = _rdoRamSsd.Checked;
-            UpdateRatioHint();
-        };
-        _rdoRamSsd.CheckedChanged += (_, _) =>
-        {
-            _numRamMb.Enabled = _rdoRamSsd.Checked;
-            UpdateRatioHint();
-        };
-        _numSsdGb.ValueChanged += (_, _) => UpdateRatioHint();
-        _numRamMb.ValueChanged += (_, _) => UpdateRatioHint();
-
-        // 状态区
-        var status = new GroupBox
-        {
-            Text = "缓存状态",
-            Dock = DockStyle.Fill,
-            Padding = new Padding(12, 4, 12, 10),
-        };
-
-        _lblStatus.Text = "状态：未挂载";
-        _lblStatus.Font = new Font(Font, FontStyle.Bold);
-        _lblStatus.AutoSize = true;
-        _lblStatus.Margin = new Padding(0, 4, 0, 8);
-
-        var metrics = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            WrapContents = true,
-            FlowDirection = FlowDirection.LeftToRight,
-            Margin = Padding.Empty,
-        };
-
-        var metricLabels = new[]
-        {
-            _lblHit, _lblRead, _lblNet, _lblEvict,
-            _lblSsd, _lblRam, _lblFiles, _lblOpenHit,
-        };
-        foreach (var label in metricLabels)
-        {
-            label.AutoSize = true;
-            label.Margin = new Padding(0, 3, 24, 3);
-            metrics.Controls.Add(label);
-        }
-
-        _barSsd.Height = 14;
-        _barSsd.Dock = DockStyle.Fill;
-        _barSsd.Margin = new Padding(0, 8, 0, 8);
-
-        _chart.Dock = DockStyle.Fill;
-        _chart.Margin = new Padding(0, 4, 0, 0);
-        _chart.BackColor = Color.White;
-        _chart.BorderStyle = BorderStyle.FixedSingle;
-        _chart.Paint += DrawHitChart;
-
-        var statusPanel = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 1,
-            RowCount = 4,
-            Margin = Padding.Empty,
-        };
-        statusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        statusPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        statusPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        statusPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 26F));
-        statusPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 130F));
-
-        statusPanel.Controls.Add(_lblStatus, 0, 0);
-        statusPanel.Controls.Add(metrics, 0, 1);
-        statusPanel.Controls.Add(_barSsd, 0, 2);
-        statusPanel.Controls.Add(_chart, 0, 3);
-
-        status.Controls.Add(statusPanel);
-
-        // 日志
-        var logGroup = new GroupBox
-        {
-            Text = "运行日志",
-            Dock = DockStyle.Fill,
-            Padding = new Padding(8, 4, 8, 8),
-        };
-
-        _txtLog.Dock = DockStyle.Fill;
-        _txtLog.Multiline = true;
-        _txtLog.ReadOnly = true;
-        _txtLog.ScrollBars = ScrollBars.Vertical;
-        _txtLog.Font = new Font("Consolas", 9F);
-        _txtLog.BackColor = Color.White;
-        _txtLog.BorderStyle = BorderStyle.None;
-        logGroup.Controls.Add(_txtLog);
-
-        var root = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 1,
-            RowCount = 3,
-            Padding = new Padding(12, 10, 12, 8),
-        };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 330F));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 170F));
-        root.Controls.Add(settings, 0, 0);
-        root.Controls.Add(status, 0, 1);
-        root.Controls.Add(logGroup, 0, 2);
-
-        // 窗口高度不足时整体滚动，保证日志与状态区不被压扁
-        var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
-        scroll.Controls.Add(root);
-        Controls.Add(scroll);
-
-        // 底部按钮
-        var buttons = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Bottom,
-            Height = 52,
-            FlowDirection = FlowDirection.RightToLeft,
-            Padding = new Padding(12, 10, 12, 10),
-            WrapContents = false,
-        };
-
-        _btnMount.Text = "挂载";
-        _btnMount.Size = new Size(110, 32);
-        _btnMount.Click += (_, _) => MountOrRemount();
-        buttons.Controls.Add(_btnMount);
-
-        _btnUnmount.Text = "卸载";
-        _btnUnmount.Size = new Size(84, 32);
-        _btnUnmount.Click += (_, _) => UnmountByUser();
-        buttons.Controls.Add(_btnUnmount);
-
-        var btnPurge = new Button { Text = "清空缓存", Size = new Size(96, 32) };
-        btnPurge.Click += (_, _) => PurgeCache();
-        buttons.Controls.Add(btnPurge);
-
-        var btnOpenCache = new Button { Text = "打开缓存目录", Size = new Size(116, 32) };
-        btnOpenCache.Click += (_, _) => OpenPath(_txtCacheDir.Text.Trim());
-        buttons.Controls.Add(btnOpenCache);
-
-        var btnOpenLog = new Button { Text = "打开日志", Size = new Size(96, 32) };
-        btnOpenLog.Click += (_, _) => OpenLog();
-        buttons.Controls.Add(btnOpenLog);
-
-        _btnWarm.Text = "预热目录...";
-        _btnWarm.Size = new Size(124, 32);
-        _btnWarm.Click += (_, _) => WarmDirectory();
-        buttons.Controls.Add(_btnWarm);
-
-        _btnWarmCancel.Text = "停止预热";
-        _btnWarmCancel.Size = new Size(88, 32);
-        _btnWarmCancel.Visible = false;
-        _btnWarmCancel.Click += (_, _) => _warmCts?.Cancel();
-        buttons.Controls.Add(_btnWarmCancel);
-
-        Controls.Add(buttons);
-
-        FormClosing += OnFormClosing;
-        SystemEvents.SessionEnding += (_, _) => _exitRequested = true;
+        page.Controls.Add(grid);
+        return page;
     }
 
-    /// <summary>按内存/SSD 上限给出容量比例提示（建议 SSD ≥ 内存 × 5）。</summary>
-    private void UpdateRatioHint()
+    private void ResetToDefaults()
     {
-        if (!_rdoRamSsd.Checked)
-        {
-            _lblRatioHint.Text = "提示：只用 SSD 时建议不低于 5GB";
-            _lblRatioHint.ForeColor = Color.Gray;
-            return;
-        }
+        if (MessageBox.Show(this, "把所有缓存与一致性参数恢复为默认值？", "恢复默认值",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
 
-        var ramMb = (double)_numRamMb.Value;
-        var ssdMb = (double)_numSsdGb.Value * 1024d;
-        if (ramMb <= 0)
-        {
-            _lblRatioHint.Text = "提示：内存上限为 0，实际只使用 SSD";
-            _lblRatioHint.ForeColor = Color.Gray;
-            return;
-        }
+        _options = new CacheOptions();
+        _options.MountPoint = CacheOptions.NormalizeMountPoint(_cboMount.Text);
+        ApplyOptionsToControls(_options);
+        AppendLog("已恢复默认值，点击“应用设置”后生效。");
+    }
 
-        var ratio = ssdMb / ramMb;
-        if (ratio < 5)
+    private void BrowseLogFile()
+    {
+        using var dialog = new SaveFileDialog
         {
-            _lblRatioHint.Text = $"提示：建议 SSD ≥ 内存 × 5（当前约 1:{ratio:0.#}）";
-            _lblRatioHint.ForeColor = Color.FromArgb(196, 96, 0);
+            Filter = "日志文件 (*.log)|*.log|所有文件|*.*",
+            FileName = string.IsNullOrWhiteSpace(_txtLogFile.Text) ? "nascache.log" : _txtLogFile.Text,
+        };
+        if (dialog.ShowDialog(this) == DialogResult.OK) _txtLogFile.Text = dialog.FileName;
+    }
+
+    private void ImportConfig()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Filter = "JSON 配置 (*.json)|*.json|所有文件|*.*",
+            FileName = "nascache.json",
+            Title = "导入 CLI 配置",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+
+        try
+        {
+            var imported = CacheOptions.Load(dialog.FileName);
+            imported.MountPoint = CacheOptions.NormalizeMountPoint(_cboMount.Text);
+            _options = imported;
+            ApplyOptionsToControls(_options);
+            SaveSettings(_options);
+            _pool.Cache = _options;
+            SavePool();
+            MarkApplied();
+            AppendLog("已从 CLI 配置导入缓存参数，已保存，重新挂载后生效。");
         }
-        else
+        catch (Exception ex)
         {
-            _lblRatioHint.Text = $"提示：内存:SSD ≈ 1:{ratio:0.#}，比例合理（建议 ≥ 1:5）";
-            _lblRatioHint.ForeColor = Color.Gray;
+            MessageBox.Show(this, "导入失败：" + ex.Message, "导入配置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
-    private static FlowLayoutPanel NewRow(params Control[] controls)
+    private void ExportConfig()
+    {
+        using var dialog = new SaveFileDialog
+        {
+            Filter = "JSON 配置 (*.json)|*.json|所有文件|*.*",
+            FileName = "nascache.json",
+            Title = "导出为 CLI 配置",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+
+        try
+        {
+            BuildPoolCore(validateBackends: false).Cache.Save(dialog.FileName);
+            MessageBox.Show(this, "已导出到：\r\n" + dialog.FileName, "导出配置",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "导出失败：" + ex.Message, "导出配置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    // ================= 布局小工具 =================
+
+    private static TableLayoutPanel CreateGrid()
+    {
+        var grid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 0,
+            Padding = new Padding(16, 12, 16, 14),
+            Margin = Padding.Empty,
+        };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 186F));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        return grid;
+    }
+
+    private static void AddRow(TableLayoutPanel grid, string labelText, Control control,
+        string? hint = null, int height = 0)
+    {
+        var row = grid.RowCount;
+        grid.RowCount += 1;
+        grid.RowStyles.Add(height > 0
+            ? new RowStyle(SizeType.Absolute, height)
+            : new RowStyle(SizeType.AutoSize));
+
+        var label = NewLabel(labelText);
+        label.Margin = new Padding(0, height > 0 ? 8 : 6, 8, 2);
+
+        control.Margin = new Padding(0, 4, 8, 4);
+        if (height > 0) control.Dock = DockStyle.Fill;
+
+        grid.Controls.Add(label, 0, row);
+        grid.Controls.Add(control, 1, row);
+
+        if (string.IsNullOrWhiteSpace(hint)) return;
+
+        row = grid.RowCount;
+        grid.RowCount += 1;
+        grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var hintLabel = NewLabel(hint, Color.Gray);
+        hintLabel.MaximumSize = new Size(780, 0);
+        hintLabel.Margin = new Padding(0, 0, 0, 8);
+        grid.Controls.Add(hintLabel, 0, row);
+        grid.SetColumnSpan(hintLabel, 2);
+    }
+
+    private static void AddSpanRow(TableLayoutPanel grid, Control control, int height)
+    {
+        var row = grid.RowCount;
+        grid.RowCount += 1;
+        grid.RowStyles.Add(height > 0
+            ? new RowStyle(SizeType.Absolute, height)
+            : new RowStyle(SizeType.AutoSize));
+
+        control.Dock = DockStyle.Fill;
+        control.Margin = new Padding(0, 2, 0, 2);
+        grid.Controls.Add(control, 0, row);
+        grid.SetColumnSpan(control, 2);
+    }
+
+    private static FlowLayoutPanel FlowRow(params Control[] controls)
     {
         var row = new FlowLayoutPanel
         {
@@ -466,18 +1000,29 @@ public sealed class MainForm : Form
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = false,
             FlowDirection = FlowDirection.LeftToRight,
-            Margin = new Padding(0, 1, 0, 1),
+            Margin = new Padding(0, 2, 0, 2),
             Padding = Padding.Empty,
         };
-
         foreach (var control in controls)
         {
-            control.Margin = new Padding(0, 2, 10, 2);
+            control.Margin = new Padding(0, 2, 8, 2);
             row.Controls.Add(control);
         }
-
         return row;
     }
+
+    private static Control WithUnit(Control control, string unit) =>
+        FlowRow(control, NewLabel(unit));
+
+    private static Control WithHint(Control control, string hint) =>
+        FlowRow(control, NewLabel(hint, Color.Gray));
+
+    private static Control Spacer(int width) => new Panel
+    {
+        Width = width,
+        Height = 1,
+        Margin = Padding.Empty,
+    };
 
     private static Label NewLabel(string text, Color? color = null)
     {
@@ -486,33 +1031,305 @@ public sealed class MainForm : Form
             Text = text,
             AutoSize = true,
             TextAlign = ContentAlignment.MiddleLeft,
-            Margin = new Padding(0, 8, 10, 3),
+            Margin = new Padding(0, 6, 8, 2),
         };
         if (color.HasValue) label.ForeColor = color.Value;
         return label;
     }
 
+    // ================= 后端列表 =================
 
-    // ---------------- 设置存取 ----------------
+    private void RefreshBackendList()
+    {
+        var selected = SelectedBackend()?.Path;
+        _lstBackends.BeginUpdate();
+        try
+        {
+            _lstBackends.Items.Clear();
+            foreach (var backend in _pool.Backends)
+            {
+                var runtime = _router?.Backends.FirstOrDefault(b =>
+                    string.Equals(b.Id, backend.Id, StringComparison.OrdinalIgnoreCase));
+
+                var item = new ListViewItem(backend.Path)
+                {
+                    Tag = backend,
+                    ForeColor = backend.ReadOnly ? Color.FromArgb(80, 80, 80) : Color.Black,
+                };
+                item.SubItems.Add(KindText(backend.Kind, backend.Path));
+                item.SubItems.Add(backend.ReadOnly ? "只读" : "读写");
+                item.SubItems.Add(SpaceText(backend, runtime));
+                _lstBackends.Items.Add(item);
+            }
+        }
+        finally
+        {
+            _lstBackends.EndUpdate();
+        }
+
+        if (selected != null)
+        {
+            foreach (ListViewItem item in _lstBackends.Items)
+            {
+                if (item.Tag is BackendOptions backend &&
+                    string.Equals(backend.Path, selected, StringComparison.OrdinalIgnoreCase))
+                {
+                    item.Selected = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    private static string KindText(BackendKind kind, string path) => kind switch
+    {
+        BackendKind.Network => "网络共享",
+        BackendKind.Usb => "移动硬盘",
+        _ => "本地磁盘",
+    };
+
+    private string SpaceText(BackendOptions backend, BackendRuntime? runtime)
+    {
+        if (runtime is { TotalBytes: > 0 })
+            return $"{CacheStatsSnapshot.FormatSize(runtime.FreeBytes)} / {CacheStatsSnapshot.FormatSize(runtime.TotalBytes)}" +
+                   (runtime.Online ? string.Empty : "（离线）");
+
+        try
+        {
+            var (free, total) = PoolRouter.VolumeInfo.Query(backend.Path);
+            return total > 0
+                ? $"{CacheStatsSnapshot.FormatSize(free)} / {CacheStatsSnapshot.FormatSize(total)}"
+                : "-";
+        }
+        catch
+        {
+            return "-";
+        }
+    }
+
+    private BackendOptions? SelectedBackend() =>
+        _lstBackends.SelectedItems.Count > 0 ? _lstBackends.SelectedItems[0].Tag as BackendOptions : null;
+
+    private void AddBackendInteractive()
+    {
+        using var dialog = new FolderBrowserDialog
+        {
+            Description = "选择后端目录：本地磁盘、移动硬盘或网络共享均可",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = false,
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        AddBackend(dialog.SelectedPath);
+    }
+
+    private void AddBackendFromText()
+    {
+        var text = _txtBackendInput.Text.Trim();
+        if (text.Length == 0) return;
+        AddBackend(text);
+    }
+
+    private void AddBackend(string rawPath)
+    {
+        var path = ResolveBackendPath(rawPath);
+        if (path.Length == 0) return;
+
+        var validation = PathValidator.ValidateBackend(path, SafeValidationPool(), ToolDirectory);
+        if (!validation.Ok)
+        {
+            MessageBox.Show(this, validation.Message ?? "路径不可用。", "无法添加后端",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        var kind = BackendClassifier.Detect(path);
+        var backend = new BackendOptions
+        {
+            Id = NextBackendId(),
+            Path = path,
+            Kind = kind,
+            ReadOnly = kind is BackendKind.Network or BackendKind.Usb,
+        };
+
+        _pool.Backends.Add(backend);
+        _pool.Normalize();
+        SavePool();
+        RefreshBackendList();
+        UpdateButtons();
+        _txtBackendInput.Clear();
+        AppendLog($"已添加后端：{backend.Path}（{KindText(kind, path)}，{(backend.ReadOnly ? "只读" : "读写")}）");
+    }
+
+    private string NextBackendId()
+    {
+        for (var i = 1; ; i++)
+        {
+            var id = "b" + i;
+            if (_pool.Backends.All(b => !string.Equals(b.Id, id, StringComparison.OrdinalIgnoreCase))) return id;
+        }
+    }
+
+    private void RemoveSelectedBackend()
+    {
+        var backend = SelectedBackend();
+        if (backend == null) return;
+
+        if (_router != null)
+        {
+            MessageBox.Show(this, "请先卸载虚拟盘，再修改后端列表。", "提示",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        _pool.Backends.RemoveAll(b => ReferenceEquals(b, backend) ||
+                                     string.Equals(b.Path, backend.Path, StringComparison.OrdinalIgnoreCase));
+        _pool.Normalize();
+        SavePool();
+        RefreshBackendList();
+        UpdateButtons();
+        AppendLog("已移除后端：" + backend.Path);
+    }
+
+    private void MoveSelected(int delta)
+    {
+        var backend = SelectedBackend();
+        if (backend == null) return;
+
+        var index = _pool.Backends.IndexOf(backend);
+        var target = index + delta;
+        if (index < 0 || target < 0 || target >= _pool.Backends.Count) return;
+
+        _pool.Backends.RemoveAt(index);
+        _pool.Backends.Insert(target, backend);
+        RefreshBackendList();
+        SavePool();
+    }
+
+    private void ToggleSelectedReadOnly()
+    {
+        var backend = SelectedBackend();
+        if (backend == null) return;
+
+        if (backend.ReadOnly)
+        {
+            if (!ConfirmVolatileWrite(backend)) return;
+            backend.ReadOnly = false;
+            if (backend.IsVolatile) backend.AcknowledgeRisk(DateTime.UtcNow);
+            AppendLog($"后端已切换为读写：{backend.Path}");
+        }
+        else
+        {
+            backend.ReadOnly = true;
+            AppendLog($"后端已切换为只读：{backend.Path}");
+        }
+
+        SavePool();
+        RefreshBackendList();
+        UpdateButtons();
+    }
+
+    /// <summary>易失性后端启用读写前的警示确认。只读同样能加速，把用户劝回只读是最好结果。</summary>
+    private bool ConfirmVolatileWrite(BackendOptions backend)
+    {
+        if (!backend.IsVolatile) return true;
+        if (backend.RiskAcknowledged) return true;
+
+        var kindName = backend.Kind == BackendKind.Network ? "网络共享" : "USB 移动硬盘";
+        var detail = backend.Kind == BackendKind.Network
+            ? "网络抖动、服务端重启或断线时，写入会直接失败，已写入的部分可能不完整。"
+            : "使用中拔出、供电不足或设备掉线时，写入会直接失败，已写入的部分可能不完整。";
+
+        var message =
+            $"即将为{kindName}启用读写模式：\n\n" +
+            "• 写入直接落到后端，不经过本地缓存暂存，也不会自动重试。\n" +
+            $"• {detail}\n" +
+            "• 因上述原因导致的数据丢失或文件损坏，本工具不承担责任。\n\n" +
+            "只读模式同样能获得完整的读取加速，并且没有写入风险。\n\n" +
+            "确定要启用读写吗？";
+
+        var result = MessageBox.Show(this, message, "启用读写模式",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+        return result == DialogResult.Yes;
+    }
+
+    // ================= 设置存取 =================
+
+    private static string ToolDirectory => AppContext.BaseDirectory.TrimEnd('\\');
+
+    private PoolOptions CurrentPoolForValidation() => BuildPoolCore(validateBackends: false);
+
+    /// <summary>构造一个只用于路径校验的上下文；缓存目录无效时退回默认值，避免校验本身抛异常。</summary>
+    private PoolOptions SafeValidationPool()
+    {
+        try
+        {
+            return CurrentPoolForValidation();
+        }
+        catch
+        {
+            var fallback = Clone(_options);
+            fallback.MountPoint = CacheOptions.NormalizeMountPoint(_cboMount.Text);
+            fallback.Normalize();
+            return new PoolOptions
+            {
+                MountPoint = fallback.MountPoint,
+                Cache = fallback,
+                Backends = _pool.Backends.Select(b => b.Clone()).ToList(),
+            };
+        }
+    }
 
     private void LoadSettings()
     {
         _loading = true;
         try
         {
-            _options = File.Exists(ConfigPath) ? CacheOptions.Load(ConfigPath) : new CacheOptions();
-        }
-        catch
-        {
-            _options = new CacheOptions();
-        }
+            try
+            {
+                _options = File.Exists(ConfigPath) ? CacheOptions.Load(ConfigPath) : new CacheOptions();
+            }
+            catch
+            {
+                _options = new CacheOptions();
+            }
 
-        ApplyOptionsToBaseControls(_options);
+            try
+            {
+                if (File.Exists(PoolConfigPath))
+                {
+                    _pool = PoolOptions.Load(PoolConfigPath);
+                }
+                else if (!string.IsNullOrWhiteSpace(_options.BackendPath))
+                {
+                    _pool = PoolOptions.FromLegacy(_options);
+                }
+                else
+                {
+                    _pool = new PoolOptions();
+                }
+            }
+            catch
+            {
+                _pool = new PoolOptions();
+            }
+
+            _pool.Cache = _options;
+            _pool.Normalize();
+
+            ApplyOptionsToControls(_options);
+            _numReserveGb.Value = _pool.ReserveBytes is { } reserve
+                ? Clamp(reserve / 1024m / 1024m / 1024m, _numReserveGb.Minimum, _numReserveGb.Maximum)
+                : 0m;
+            RefreshBackendList();
+        }
+        finally
+        {
+            _loading = false;
+        }
 
         _chkMinimizeTray.Checked = _prefs.MinimizeToTray;
         _chkAutoStart.Checked = IsAutoStartEnabled();
         _prefs.AutoStart = _chkAutoStart.Checked;
-        _loading = false;
     }
 
     private void SaveSettings(CacheOptions options)
@@ -527,33 +1344,187 @@ public sealed class MainForm : Form
         }
     }
 
-    private void ApplyOptionsToBaseControls(CacheOptions options)
+    private void SavePool()
     {
-        _loading = true;
-        RefreshSources(options.BackendPath);
-        FillMountLetters(options.MountPoint);
-        _txtCacheDir.Text = options.CacheDirectory;
-        _numSsdGb.Value = Clamp((decimal)options.SsdCacheSizeGb, _numSsdGb.Minimum, _numSsdGb.Maximum);
-        _numRamMb.Value = Clamp(options.RamCacheSizeMb, (int)_numRamMb.Minimum, (int)_numRamMb.Maximum);
-        _rdoRamSsd.Checked = options.RamCacheEnabled;
-        _rdoSsdOnly.Checked = !options.RamCacheEnabled;
-        _numRamMb.Enabled = options.RamCacheEnabled;
-        _rdoReadWrite.Checked = !options.ReadOnly;
-        _rdoReadOnly.Checked = options.ReadOnly;
-        _numMaxFileMb.Value = Clamp((decimal)options.MaxCacheFileSizeMb, _numMaxFileMb.Minimum, _numMaxFileMb.Maximum);
-        UpdateRatioHint();
-        _loading = false;
+        try
+        {
+            _pool.Save(PoolConfigPath);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"保存池配置失败：{ex.Message}");
+        }
     }
 
-    private void OpenAdvancedSettings()
-    {
-        using var form = new AdvancedSettingsForm(_options, ConfigPath);
-        if (form.ShowDialog(this) != DialogResult.OK) return;
+    // ================= 应用设置 / 未保存更改 =================
 
-        _options = form.Options;
-        ApplyOptionsToBaseControls(_options);
-        SaveSettings(_options);
-        AppendLog("高级设置已保存，重新挂载后生效。");
+    /// <summary>把界面上的设置收集成一份可比较的快照；参数还不合法时返回 null。</summary>
+    private string? CaptureSnapshot()
+    {
+        try
+        {
+            var pool = BuildPoolCore(validateBackends: false);
+            // 后端列表的增删/排序是即时保存的，不参与“未应用”判断，否则加个目录就一直显示未应用。
+            pool.Backends.Clear();
+            return JsonSerializer.Serialize(pool, CacheOptions.JsonOptions);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>把当前界面状态记为“已保存/已应用”，并刷新应用按钮。</summary>
+    private void MarkApplied()
+    {
+        _appliedSnapshot = CaptureSnapshot();
+        _snapshotReady = true;
+        _hasPendingChanges = false;
+        RefreshDirtyUi();
+    }
+
+    private void OnSettingChanged(object? sender, EventArgs e)
+    {
+        if (_loading) return;
+        RefreshDirtyUi();
+    }
+
+    /// <summary>递归给所有设置控件挂上“改动即检查”的事件；运行日志框除外。</summary>
+    private void HookDirtyTracking(Control root)
+    {
+        foreach (Control control in root.Controls)
+        {
+            if (ReferenceEquals(control, _txtLog)) continue;
+
+            switch (control)
+            {
+                case NumericUpDown numeric:
+                    numeric.ValueChanged += OnSettingChanged;
+                    break;
+                case CheckBox check:
+                    check.CheckedChanged += OnSettingChanged;
+                    break;
+                case RadioButton radio:
+                    radio.CheckedChanged += OnSettingChanged;
+                    break;
+                case ComboBox combo:
+                    combo.SelectedIndexChanged += OnSettingChanged;
+                    combo.TextChanged += OnSettingChanged;
+                    break;
+                case TextBox text:
+                    text.TextChanged += OnSettingChanged;
+                    break;
+            }
+
+            if (control.HasChildren) HookDirtyTracking(control);
+        }
+    }
+
+    private void RefreshDirtyUi()
+    {
+        if (_loading || _closing || !_snapshotReady) return;
+
+        var current = CaptureSnapshot();
+        _hasPendingChanges = current == null || !string.Equals(current, _appliedSnapshot, StringComparison.Ordinal);
+
+        _btnApply.Enabled = _hasPendingChanges;
+        if (_fontBold != null) _btnApply.Font = _hasPendingChanges ? _fontBold : Font;
+        _lblDirty.Text = _hasPendingChanges ? "● 有未应用的更改" : "设置已应用";
+        _lblDirty.ForeColor = _hasPendingChanges
+            ? Color.FromArgb(198, 88, 0)
+            : Color.FromArgb(110, 110, 110);
+        Text = _hasPendingChanges ? _titleBase + " *" : _titleBase;
+    }
+
+    /// <summary>点“应用设置”：校验 → 落盘 → 若已挂载则询问是否立刻重新挂载。</summary>
+    private bool ApplyChanges()
+    {
+        var pool = BuildPool(out var error);
+        if (pool == null)
+        {
+            MessageBox.Show(this, error ?? "设置不完整，无法应用。", "无法应用设置",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+
+        _pool = pool;
+        _options = pool.Cache;
+        SaveSettings(pool.Cache);
+        SavePool();
+        RefreshBackendList();
+        MarkApplied();
+        UpdateStatus();
+        AppendLog("设置已保存。");
+
+        if (_instance == null)
+        {
+            AppendLog("虚拟盘尚未挂载，点击“挂载”后生效。");
+            return true;
+        }
+
+        var remount = MessageBox.Show(this,
+            "设置已保存，但需要重新挂载虚拟盘才会生效。\r\n\r\n现在立即重新挂载吗？\r\n" +
+            "（正在读写虚拟盘的程序可能短暂读取失败）",
+            "应用设置", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (remount == DialogResult.Yes)
+        {
+            MountOrRemount(confirmed: true);
+        }
+        else
+        {
+            AppendLog("设置已保存，等待重新挂载后生效。");
+        }
+
+        return true;
+    }
+
+    private void ApplyOptionsToControls(CacheOptions options)
+    {
+        _loading = true;
+        try
+        {
+            FillMountLetters(options.MountPoint);
+            _txtCacheDir.Text = options.CacheDirectory;
+            _numSsdGb.Value = Clamp((decimal)options.SsdCacheSizeGb, _numSsdGb.Minimum, _numSsdGb.Maximum);
+            _numRamMb.Value = Clamp(options.RamCacheSizeMb, (int)_numRamMb.Minimum, (int)_numRamMb.Maximum);
+            _rdoRamSsd.Checked = options.RamCacheEnabled;
+            _rdoSsdOnly.Checked = !options.RamCacheEnabled;
+            _numRamMb.Enabled = options.RamCacheEnabled;
+
+            _numMaxFileMb.Value = Clamp((decimal)options.MaxCacheFileSizeMb,
+                _numMaxFileMb.Minimum, _numMaxFileMb.Maximum);
+            _numRamMaxMb.Value = Clamp(options.RamMaxFileSizeMb,
+                (int)_numRamMaxMb.Minimum, (int)_numRamMaxMb.Maximum);
+            _numBlockKb.Value = Clamp(options.BlockSizeKb, (int)_numBlockKb.Minimum, (int)_numBlockKb.Maximum);
+            _numPromoteHits.Value = Clamp(options.RamChunkPromoteHits,
+                (int)_numPromoteHits.Minimum, (int)_numPromoteHits.Maximum);
+            _numBackendConcurrency.Value = Clamp(options.BackendReadConcurrency,
+                (int)_numBackendConcurrency.Minimum, (int)_numBackendConcurrency.Maximum);
+            _chkPrefetch.Checked = options.PrefetchOnOpen;
+
+            _chkValidateOnOpen.Checked = options.ValidateOnOpen;
+            _numValidateTtl.Value = Clamp(options.ValidateTtlSeconds,
+                (int)_numValidateTtl.Minimum, (int)_numValidateTtl.Maximum);
+            _chkServeStale.Checked = options.ServeStaleWhenBackendUnavailable;
+
+            var level = string.IsNullOrWhiteSpace(options.LogLevel) ? "Info" : options.LogLevel;
+            var levelIndex = _cboLogLevel.Items.IndexOf(level);
+            _cboLogLevel.SelectedIndex = levelIndex >= 0 ? levelIndex : 1;
+            _txtLogFile.Text = options.LogFile ?? string.Empty;
+            _numStatsInterval.Value = Clamp(options.StatsIntervalSeconds,
+                (int)_numStatsInterval.Minimum, (int)_numStatsInterval.Maximum);
+
+            _cboPlacement.SelectedIndex = _pool.Placement == PlacementPolicy.MostFree ? 1 : 0;
+
+            UpdateRatioHint();
+            UpdateTierHint();
+        }
+        finally
+        {
+            _loading = false;
+        }
+
+        RefreshDirtyUi();
     }
 
     private static CacheOptions Clone(CacheOptions source)
@@ -565,37 +1536,8 @@ public sealed class MainForm : Form
     private static decimal Clamp(decimal value, decimal min, decimal max) =>
         value < min ? min : value > max ? max : value;
 
-    private void RefreshSources(string? select)
-    {
-        _cboSource.Items.Clear();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        try
-        {
-            using var network = Registry.CurrentUser.OpenSubKey("Network");
-            if (network != null)
-            {
-                foreach (var name in network.GetSubKeyNames())
-                {
-                    using var sub = network.OpenSubKey(name);
-                    if (sub?.GetValue("RemotePath") is not string remote || !remote.StartsWith(@"\\")) continue;
-                    var display = $"{name.ToUpperInvariant()}: → {remote.TrimEnd('\\')}";
-                    if (seen.Add(display)) _cboSource.Items.Add(display);
-                }
-            }
-        }
-        catch
-        {
-            // 读取映射盘列表失败时允许手工输入
-        }
-
-        if (!string.IsNullOrWhiteSpace(select) && !seen.Contains(select))
-            _cboSource.Items.Add($"未保存的路径 → {select}");
-
-        if (!string.IsNullOrWhiteSpace(select)) _cboSource.Text = select;
-        else if (_cboSource.Items.Count > 0) _cboSource.SelectedIndex = 0;
-        else _cboSource.Text = @"\\NAS\Games";
-    }
+    private static int Clamp(int value, int min, int max) =>
+        value < min ? min : value > max ? max : value;
 
     private void FillMountLetters(string? current)
     {
@@ -613,101 +1555,68 @@ public sealed class MainForm : Form
 
     private static string ResolveBackendPath(string? input)
     {
-        var text = (input ?? string.Empty).Trim();
+        var text = (input ?? string.Empty).Trim().Trim('"');
         if (text.Length == 0) return string.Empty;
-
-        var arrow = text.IndexOf('→');
-        if (arrow >= 0) text = text[(arrow + 1)..].Trim();
-
-        if (text.StartsWith(@"\\", StringComparison.Ordinal))
-            return text.TrimEnd('\\');
-
-        if (Regex.IsMatch(text, @"^[A-Za-z]:\\?$"))
-        {
-            var drive = char.ToUpperInvariant(text[0]).ToString();
-            try
-            {
-                using var key = Registry.CurrentUser.OpenSubKey($@"Network\{drive}");
-                if (key?.GetValue("RemotePath") is string remote && remote.StartsWith(@"\\"))
-                    return remote.TrimEnd('\\');
-            }
-            catch
-            {
-                // 忽略，按本地路径处理
-            }
-
-            return Path.GetFullPath(drive + Path.DirectorySeparatorChar);
-        }
-
-        try
-        {
-            if (Path.IsPathRooted(text))
-            {
-                var full = Path.GetFullPath(text);
-                var root = Path.GetPathRoot(full);
-                return string.Equals(full, root, StringComparison.OrdinalIgnoreCase)
-                    ? full
-                    : full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            }
-        }
-        catch
-        {
-            // 无效路径交给后续校验提示用户
-        }
-
-        return text;
+        return PathValidator.Normalize(text);
     }
 
-    private CacheOptions? BuildOptions(out string? error)
+    /// <summary>把界面上的设置收集成池配置；validateBackends 为 false 时只做结构组装。</summary>
+    private PoolOptions BuildPoolCore(bool validateBackends)
+    {
+        var options = Clone(_options);
+        options.MountPoint = CacheOptions.NormalizeMountPoint(_cboMount.Text);
+        options.CacheDirectory = Path.GetFullPath(_txtCacheDir.Text.Trim().Length == 0
+            ? Path.Combine(DataDirectory, "cache")
+            : _txtCacheDir.Text.Trim());
+
+        options.SsdCacheSizeGb = (double)_numSsdGb.Value;
+        options.RamCacheEnabled = _rdoRamSsd.Checked;
+        options.RamCacheSizeMb = _rdoRamSsd.Checked ? (int)_numRamMb.Value : 0;
+
+        options.MaxCacheFileSizeMb = (double)_numMaxFileMb.Value;
+        options.RamMaxFileSizeMb = (int)_numRamMaxMb.Value;
+        options.BlockSizeKb = (int)_numBlockKb.Value;
+        options.RamChunkPromoteHits = (int)_numPromoteHits.Value;
+        options.BackendReadConcurrency = (int)_numBackendConcurrency.Value;
+        options.PrefetchOnOpen = _chkPrefetch.Checked;
+
+        options.ValidateOnOpen = _chkValidateOnOpen.Checked;
+        options.ValidateTtlSeconds = (int)_numValidateTtl.Value;
+        options.ServeStaleWhenBackendUnavailable = _chkServeStale.Checked;
+
+        options.LogLevel = _cboLogLevel.Text;
+        options.LogFile = string.IsNullOrWhiteSpace(_txtLogFile.Text) ? null : _txtLogFile.Text.Trim();
+        options.StatsIntervalSeconds = (int)_numStatsInterval.Value;
+        options.Normalize();
+
+        var pool = new PoolOptions
+        {
+            MountPoint = options.MountPoint,
+            Cache = options,
+            Placement = _cboPlacement.SelectedIndex == 1 ? PlacementPolicy.MostFree : PlacementPolicy.Sequential,
+            ReserveBytes = _numReserveGb.Value > 0
+                ? (long)(_numReserveGb.Value * 1024m * 1024m * 1024m)
+                : null,
+            Backends = _pool.Backends.Select(b => b.Clone()).ToList(),
+        };
+        pool.Normalize();
+        return pool;
+    }
+
+    private PoolOptions? BuildPool(out string? error)
     {
         error = null;
-        var backend = ResolveBackendPath(_cboSource.Text);
-        if (string.IsNullOrWhiteSpace(backend))
-        {
-            error = "请选择或填写后端目录（UNC 网络共享或本地 HDD 目录）。";
-            return null;
-        }
-        var isUnc = backend.StartsWith(@"\\", StringComparison.Ordinal);
-        var isLocalAbsolute = backend.Length >= 3 && backend[1] == ':' && Path.IsPathRooted(backend);
-        if (!isUnc && !isLocalAbsolute)
-        {
-            error = "后端目录必须是 UNC 网络共享（\\\\服务器\\共享）或本地绝对路径（例如 E:\\Games）。";
-            return null;
-        }
-        if (!Directory.Exists(backend))
-        {
-            error = $"无法访问后端目录：{backend}\r\n请确认目录存在；UNC 路径还需确认网络共享可访问。";
-            return null;
-        }
 
-        var mount = CacheOptions.NormalizeMountPoint(_cboMount.Text);
-        if (Directory.Exists(mount + "\\"))
-        {
-            error = $"盘符 {mount} 已被占用，请换一个。";
-            return null;
-        }
-
-        var cacheDir = _txtCacheDir.Text.Trim();
-        if (string.IsNullOrWhiteSpace(cacheDir))
+        if (string.IsNullOrWhiteSpace(_txtCacheDir.Text))
         {
             error = "请选择本地 SSD 缓存目录。";
             return null;
         }
 
+        PoolOptions pool;
         try
         {
-            cacheDir = Path.GetFullPath(cacheDir);
-            var root = Path.GetPathRoot(cacheDir);
-            if (string.IsNullOrEmpty(root) || root.StartsWith(@"\\", StringComparison.Ordinal))
-            {
-                error = "缓存目录必须是本地磁盘路径，例如 D:\\NasCache。";
-                return null;
-            }
-            if (new DriveInfo(root).DriveType == DriveType.Network)
-            {
-                error = "缓存目录不能放在网络盘上，否则起不到加速作用。";
-                return null;
-            }
+            pool = BuildPoolCore(validateBackends: false);
         }
         catch (Exception ex)
         {
@@ -715,29 +1624,82 @@ public sealed class MainForm : Form
             return null;
         }
 
-        var options = Clone(_options);
-        options.MountPoint = mount;
-        options.BackendPath = backend;
-        options.CacheDirectory = cacheDir;
-        options.SsdCacheSizeGb = (double)_numSsdGb.Value;
-        options.RamCacheEnabled = _rdoRamSsd.Checked;
-        options.RamCacheSizeMb = _rdoRamSsd.Checked ? (int)_numRamMb.Value : 0;
-        options.ReadOnly = _rdoReadOnly.Checked;
-        options.MaxCacheFileSizeMb = (double)_numMaxFileMb.Value;
-        options.Normalize();
-        return options;
+        var cacheRoot = Path.GetPathRoot(pool.CacheRoot);
+        if (string.IsNullOrEmpty(cacheRoot) || cacheRoot.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            error = "缓存目录必须是本地磁盘路径，例如 D:\\NasCache。";
+            return null;
+        }
+
+        try
+        {
+            if (new DriveInfo(cacheRoot).DriveType == DriveType.Network)
+            {
+                error = "缓存目录不能放在网络盘上，否则起不到加速作用。";
+                return null;
+            }
+        }
+        catch
+        {
+            // 无法判断就交给后续创建失败提示
+        }
+
+        if (pool.Backends.Count == 0)
+        {
+            error = "请至少添加一个后端目录。";
+            return null;
+        }
+
+        if (Directory.Exists(pool.MountPoint + "\\"))
+        {
+            error = $"盘符 {pool.MountPoint} 已被占用，请换一个。";
+            return null;
+        }
+
+        foreach (var backend in pool.Backends)
+        {
+            // 校验时要把自己排除掉，否则会被「与已添加后端重合」误判。
+            var context = new PoolOptions
+            {
+                MountPoint = pool.MountPoint,
+                Cache = pool.Cache,
+                MetadataRoot = pool.MetadataRoot,
+                Backends = pool.Backends.Where(b => !ReferenceEquals(b, backend)).ToList(),
+            };
+
+            var validation = PathValidator.ValidateBackend(backend.Path, context, ToolDirectory);
+            if (!validation.Ok)
+            {
+                error = validation.Message;
+                return null;
+            }
+
+            if (!Directory.Exists(backend.Path))
+            {
+                error = $"无法访问后端目录：{backend.Path}\r\n请确认目录存在；网络共享还需确认可访问。";
+                return null;
+            }
+
+            if (!backend.ReadOnly && backend.IsVolatile && !ConfirmVolatileWrite(backend))
+            {
+                error = $"已取消：{backend.Path} 未确认读写风险。";
+                return null;
+            }
+        }
+
+        return pool;
     }
 
-    // ---------------- 挂载 / 卸载 ----------------
+    // ================= 挂载 / 卸载 =================
 
-    private bool MountOrRemount(bool silent = false)
+    private bool MountOrRemount(bool silent = false, bool confirmed = false)
     {
         if (_instance != null)
         {
-            if (!silent)
+            if (!silent && !confirmed)
             {
                 var result = MessageBox.Show(this,
-                    "修改设置需要重新挂载虚拟盘。\r\n正在运行的游戏可能读取失败，确定继续吗？",
+                    "修改设置需要重新挂载虚拟盘。\r\n正在运行的程序可能读取失败，确定继续吗？",
                     "重新挂载", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (result != DialogResult.Yes) return false;
             }
@@ -745,66 +1707,73 @@ public sealed class MainForm : Form
             Unmount();
         }
 
-        var options = BuildOptions(out var error);
-        if (options == null)
+        var pool = BuildPool(out var error);
+        if (pool == null)
         {
             if (silent) AppendLog("自动挂载失败：" + (error ?? "参数有误"));
             else MessageBox.Show(this, error ?? "参数有误", "无法挂载", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
 
-        CacheEngine? engine = null;
+        PoolRouter? router = null;
         Log? log = null;
         Dokan? dokan = null;
         DokanInstance? instance = null;
         try
         {
-            Directory.CreateDirectory(options.CacheDirectory);
-            log = new Log(options.EffectiveLogFile, Log.ParseLevel(options.LogLevel), false);
-            engine = new CacheEngine(options, log);
-            engine.Initialize();
-            engine.OnStats = snapshot => SafeInvoke(() => AppendLog("[统计] " + snapshot.ToConsoleLine()));
+            Directory.CreateDirectory(pool.CacheRoot);
+            log = new Log(pool.Cache.EffectiveLogFile, Log.ParseLevel(pool.Cache.LogLevel), false);
+            router = new PoolRouter(pool, log);
+            router.Initialize();
+            router.BackendStateChanged += change => SafeInvoke(() =>
+                AppendLog(change.Online
+                    ? $"后端已恢复：{change.BackendId}"
+                    : $"后端离线：{change.BackendId}，请检查存储设备状态。"));
 
-            var fileSystem = new DokanFileSystem(engine, options, log);
+            var fileSystem = new AggregateFileSystem(router, log);
             dokan = new Dokan(new GuiDokanLogger(log));
             instance = new DokanInstanceBuilder(dokan)
                 .ConfigureOptions(o =>
                 {
                     o.Options = DokanOptions.FixedDrive;
-                    o.MountPoint = options.MountPoint + "\\";
+                    o.MountPoint = pool.MountPoint + "\\";
                     o.TimeOut = TimeSpan.FromSeconds(30);
                     o.SingleThread = false;
                 })
                 .Build(fileSystem);
 
-            _engine = engine;
+            _router = router;
             _log = log;
             _dokan = dokan;
             _instance = instance;
             _fileSystem = fileSystem;
-            _activeOptions = options;
-            _options = Clone(options);
+            _activePool = pool;
+            _pool = pool;
+            _options = pool.Cache;
             _hitHistory.Clear();
 
-            SaveSettings(options);
+            SaveSettings(pool.Cache);
+            SavePool();
+            RefreshBackendList();
+            MarkApplied();
             UpdateButtons();
             UpdateStatus();
-            AppendLog($"已挂载 {options.MountPoint}\\ → {options.BackendPath}");
-            AppendLog($"缓存目录 {options.CacheDirectory}；SSD 上限 {options.SsdCacheSizeGb:0.#} GB；" +
-                      (options.RamCacheEnabled ? $"RAM 上限 {options.RamCacheSizeMb} MB" : "仅使用 SSD 缓存"));
-            AppendLog($"单文件缓存上限 {options.MaxCacheFileSizeMb:0.#} MB；" +
-                      (_chkMinimizeTray.Checked ? "关闭窗口最小化到托盘" : "关闭窗口即退出"));
+
+            AppendLog($"已挂载 {pool.MountPoint}\\ → {string.Join(" + ", pool.Backends.Select(b => b.Path))}");
+            AppendLog($"策略 {PlacementText(pool.Placement)}；缓存目录 {pool.CacheRoot}；" +
+                      $"SSD 上限 {pool.Cache.SsdCacheSizeGb:0.#} GB；" +
+                      (pool.Cache.RamCacheEnabled ? $"RAM 上限 {pool.Cache.RamCacheSizeMb} MB" : "仅使用 SSD 缓存"));
             return true;
         }
         catch (Exception ex)
         {
             try { instance?.Dispose(); } catch { /* ignore */ }
             try { dokan?.Dispose(); } catch { /* ignore */ }
-            try { engine?.Dispose(); } catch { /* ignore */ }
+            try { router?.Dispose(); } catch { /* ignore */ }
             try { log?.Dispose(); } catch { /* ignore */ }
 
             var hint = ex is DllNotFoundException
-                ? "未找到 Dokan 驱动，请先安装 C:\\Program Files\\Dokan 下的驱动。"
+                ? "未找到 Dokan 驱动，请先安装 Dokan 2.3.1.1000 驱动（需要管理员权限）。"
                 : "请确认盘符未被占用、后端目录可访问，并查看日志。";
             if (silent)
             {
@@ -821,10 +1790,13 @@ public sealed class MainForm : Form
         }
     }
 
+    private static string PlacementText(PlacementPolicy policy) =>
+        policy == PlacementPolicy.MostFree ? "选剩余最多" : "顺序填充";
+
     private void UnmountByUser()
     {
         if (_instance == null) return;
-        var result = MessageBox.Show(this, "确定卸载虚拟盘？正在运行的游戏会读取失败。", "卸载",
+        var result = MessageBox.Show(this, "确定卸载虚拟盘？正在运行的程序会读取失败。", "卸载",
             MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (result != DialogResult.Yes) return;
         Unmount();
@@ -840,14 +1812,15 @@ public sealed class MainForm : Form
         _dokan = null;
         _fileSystem = null;
 
-        try { _engine?.Dispose(); } catch { /* ignore */ }
-        _engine = null;
+        try { _router?.Dispose(); } catch { /* ignore */ }
+        _router = null;
 
         try { _log?.Dispose(); } catch { /* ignore */ }
         _log = null;
 
-        _activeOptions = null;
+        _activePool = null;
         AppendLog("已卸载虚拟盘。");
+        RefreshBackendList();
         UpdateButtons();
         UpdateStatus();
     }
@@ -859,27 +1832,18 @@ public sealed class MainForm : Form
 
         try
         {
-            if (_engine != null)
+            if (_router != null)
             {
-                _engine.Purge();
+                foreach (var backend in _router.Backends) backend.Engine.Purge();
             }
             else
             {
-                var cacheDir = _txtCacheDir.Text.Trim();
-                if (string.IsNullOrWhiteSpace(cacheDir)) return;
-                var probe = new CacheOptions
-                {
-                    BackendPath = _txtCacheDir.Text,
-                    CacheDirectory = cacheDir,
-                    SsdCacheSizeGb = 1,
-                    RamCacheEnabled = false,
-                    StatsIntervalSeconds = 3600,
-                };
-                probe.Normalize();
-                using var log = new Log(Path.Combine(cacheDir, "logs", "nascache.log"), LogLevel.Warn, false);
-                using var engine = new CacheEngine(probe, log);
-                engine.Initialize();
-                engine.Purge();
+                var pool = BuildPoolCore(validateBackends: false);
+                Directory.CreateDirectory(pool.CacheRoot);
+                using var log = new Log(pool.Cache.EffectiveLogFile, LogLevel.Warn, false);
+                using var router = new PoolRouter(pool, log);
+                router.Initialize();
+                foreach (var backend in router.Backends) backend.Engine.Purge();
             }
 
             AppendLog("缓存已清空。");
@@ -890,11 +1854,52 @@ public sealed class MainForm : Form
         }
     }
 
-    // ---------------- 状态刷新 ----------------
+    // ================= 状态刷新 =================
+
+    private sealed record PoolStats(
+        long ReadOps, long ReadBytes, long CacheOps, long BackendBytes,
+        long Evictions, long EvictedBytes, long CachedBytes, int CachedFiles,
+        long ChunkBytes, int ChunkCount, long RamBytes, long Opens, long OpenHits)
+    {
+        public double HitRate => ReadOps == 0 ? 0 : (double)CacheOps / ReadOps;
+        public double OpenHitRate => Opens == 0 ? 0 : (double)OpenHits / Opens;
+    }
+
+    private PoolStats? Aggregate()
+    {
+        if (_router == null) return null;
+
+        long readOps = 0, readBytes = 0, cacheOps = 0, backendBytes = 0;
+        long evictions = 0, evictedBytes = 0, cachedBytes = 0, chunkBytes = 0, ramBytes = 0, opens = 0, openHits = 0;
+        var cachedFiles = 0;
+        var chunkCount = 0;
+
+        foreach (var backend in _router.Backends)
+        {
+            var stats = backend.Engine.Stats;
+            readOps += stats.ReadOps;
+            readBytes += stats.ReadBytes;
+            cacheOps += stats.RamOps + stats.SsdOps;
+            backendBytes += stats.SmbReadBytes;
+            evictions += stats.Evictions;
+            evictedBytes += stats.EvictedBytes;
+            opens += stats.Opens;
+            openHits += stats.OpenHits;
+            cachedBytes += backend.Engine.CachedBytes;
+            cachedFiles += backend.Engine.CachedFileCount;
+            chunkBytes += backend.Engine.CachedChunkBytes;
+            chunkCount += backend.Engine.CachedChunkCount;
+            ramBytes += backend.Engine.RamCachedBytes;
+        }
+
+        return new PoolStats(readOps, readBytes, cacheOps, backendBytes, evictions, evictedBytes,
+            cachedBytes, cachedFiles, chunkBytes, chunkCount, ramBytes, opens, openHits);
+    }
 
     private void UpdateStatus()
     {
-        if (_engine == null)
+        var stats = Aggregate();
+        if (_router == null || _activePool == null || stats == null)
         {
             _lblStatus.Text = "状态：未挂载";
             _lblHit.Text = "命中率：-";
@@ -911,27 +1916,26 @@ public sealed class MainForm : Form
             return;
         }
 
-        var options = _activeOptions!;
-        var snapshot = _engine.Snapshot();
+        var options = _activePool.Cache;
+        var offline = _router.Backends.Count(b => !b.Online);
 
-        _lblStatus.Text = $"状态：已挂载 {options.MountPoint}\\ → {options.BackendPath}";
-        _lblHit.Text = $"命中率：{snapshot.HitRate:P1}";
-        _lblRead.Text = $"读取量：{CacheStatsSnapshot.FormatSize(snapshot.ReadBytes)}";
-        _lblNet.Text = $"后端流量：{CacheStatsSnapshot.FormatSize(snapshot.NetworkReadBytes)}";
-        _lblEvict.Text = $"淘汰：{snapshot.Evictions} 个 / {CacheStatsSnapshot.FormatSize(snapshot.EvictedBytes)}";
-        var totalSsdBytes = snapshot.CachedBytes + snapshot.ChunkCachedBytes;
+        _lblStatus.Text = $"状态：已挂载 {_activePool.MountPoint}\\ → {_router.Backends.Count} 个后端" +
+                          (offline > 0 ? $"（{offline} 个离线，请检查存储设备）" : string.Empty) +
+                          (_hasPendingChanges ? "｜设置已修改，需重新挂载生效" : string.Empty);
+        _lblHit.Text = $"命中率：{stats.HitRate:P1}";
+        _lblRead.Text = $"读取量：{CacheStatsSnapshot.FormatSize(stats.ReadBytes)}";
+        _lblNet.Text = $"后端流量：{CacheStatsSnapshot.FormatSize(stats.BackendBytes)}";
+        _lblEvict.Text = $"淘汰：{stats.Evictions} 个 / {CacheStatsSnapshot.FormatSize(stats.EvictedBytes)}";
+        var totalSsdBytes = stats.CachedBytes + stats.ChunkBytes;
         _lblSsd.Text = "SSD 已用：" + (options.SsdCacheSizeBytes == long.MaxValue
             ? $"{CacheStatsSnapshot.FormatSize(totalSsdBytes)} / 不限"
             : $"{CacheStatsSnapshot.FormatSize(totalSsdBytes)} / {CacheStatsSnapshot.FormatSize(options.SsdCacheSizeBytes)}");
         _lblRam.Text = "RAM 已用：" + (options.RamCacheEnabled
-            ? $"{CacheStatsSnapshot.FormatSize(snapshot.RamCachedBytes)} / {options.RamCacheSizeMb} MB" +
-              (snapshot.RamChunkBytes > 0
-                  ? $"（热块 {CacheStatsSnapshot.FormatSize(snapshot.RamChunkBytes)}）"
-                  : string.Empty)
+            ? $"{CacheStatsSnapshot.FormatSize(stats.RamBytes)} / {options.RamCacheSizeMb} MB"
             : "未启用");
-        _lblFiles.Text = $"缓存文件：{snapshot.CachedFiles.ToString(CultureInfo.InvariantCulture)}" +
-                         $"（大文件块：{snapshot.ChunkCachedChunks.ToString(CultureInfo.InvariantCulture)}）";
-        _lblOpenHit.Text = $"打开命中率：{snapshot.OpenHitRate:P1}";
+        _lblFiles.Text = $"缓存文件：{stats.CachedFiles.ToString(CultureInfo.InvariantCulture)}" +
+                         $"（大文件块：{stats.ChunkCount.ToString(CultureInfo.InvariantCulture)}）";
+        _lblOpenHit.Text = $"打开命中率：{stats.OpenHitRate:P1}";
 
         if (options.SsdCacheSizeBytes == long.MaxValue || options.SsdCacheSizeBytes <= 0)
         {
@@ -942,16 +1946,30 @@ public sealed class MainForm : Form
             _barSsd.Value = (int)Math.Clamp(totalSsdBytes * 100 / options.SsdCacheSizeBytes, 0, 100);
         }
 
-        UpdateTrayText(snapshot);
+        UpdateTrayText(stats);
     }
 
     private void OnTick()
     {
         UpdateStatus();
-        if (_engine != null)
+        var stats = Aggregate();
+        if (stats != null)
         {
-            _hitHistory.Add(_engine.Snapshot().HitRate);
+            _hitHistory.Add(stats.HitRate);
             if (_hitHistory.Count > 180) _hitHistory.RemoveAt(0);
+        }
+
+        if (_router != null)
+        {
+            for (var i = 0; i < _lstBackends.Items.Count && i < _router.Backends.Count; i++)
+            {
+                var backend = _router.Backends[i];
+                var option = _pool.Backends.FirstOrDefault(b =>
+                    string.Equals(b.Id, backend.Id, StringComparison.OrdinalIgnoreCase));
+                if (option == null) continue;
+                _lstBackends.Items[i].SubItems[3].Text = SpaceText(option, backend);
+                _lstBackends.Items[i].SubItems[2].Text = option.ReadOnly ? "只读" : "读写";
+            }
         }
 
         _chart.Invalidate();
@@ -963,7 +1981,7 @@ public sealed class MainForm : Form
         graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         graphics.Clear(Color.White);
 
-        var plot = new Rectangle(10, 20, Math.Max(10, _chart.Width - 20), Math.Max(10, _chart.Height - 38));
+        var plot = new Rectangle(10, 18, Math.Max(10, _chart.Width - 20), Math.Max(10, _chart.Height - 32));
         using var gridPen = new Pen(Color.FromArgb(235, 235, 235));
         using var axisPen = new Pen(Color.FromArgb(210, 210, 210));
         using var font = new Font("Microsoft YaHei UI", 8F);
@@ -994,19 +2012,19 @@ public sealed class MainForm : Form
         graphics.DrawString("100%", font, brush, plot.Right + 2, plot.Top - 2);
         graphics.DrawString("0%", font, brush, plot.Right + 2, plot.Bottom - 12);
         graphics.DrawString($"命中率曲线（最近 {_hitHistory.Count} 秒，每秒采样）", font, brush,
-            plot.Left + 2, plot.Top - 16);
+            plot.Left + 2, plot.Top - 15);
     }
 
-    private void UpdateTrayText(CacheStatsSnapshot? snapshot)
+    private void UpdateTrayText(PoolStats? stats)
     {
         if (_tray == null) return;
-        if (_engine == null || snapshot == null || _activeOptions == null)
+        if (_router == null || stats == null || _activePool == null)
         {
             _tray.Text = "NasCache 未挂载";
             return;
         }
 
-        _tray.Text = $"NasCache {_activeOptions.MountPoint} 命中 {snapshot.HitRate:P0}";
+        _tray.Text = $"NasCache {_activePool.MountPoint} 命中 {stats.HitRate:P0}";
     }
 
     private void UpdateButtons()
@@ -1016,9 +2034,13 @@ public sealed class MainForm : Form
         _btnUnmount.Enabled = mounted;
         _btnWarm.Enabled = mounted && _warmCts == null;
         _btnWarmCancel.Visible = _warmCts != null;
+
+        var hasSelection = SelectedBackend() != null;
+        _btnRemoveBackend.Enabled = hasSelection && !mounted;
+        _btnToggleReadOnly.Enabled = hasSelection;
     }
 
-    // ---------------- 工具 ----------------
+    // ================= 工具 =================
 
     private void AppendLog(string message)
     {
@@ -1049,28 +2071,6 @@ public sealed class MainForm : Form
         catch (InvalidOperationException)
         {
             // 句柄已销毁
-        }
-    }
-
-    private void BrowseSource()
-    {
-        using var dialog = new FolderBrowserDialog
-        {
-            Description = "选择后端目录：可以是 UNC 网络共享，也可以是本地 HDD 目录",
-            UseDescriptionForTitle = true,
-            ShowNewFolderButton = false,
-        };
-        if (DialogResult.OK == dialog.ShowDialog(this) && !string.IsNullOrWhiteSpace(dialog.SelectedPath))
-        {
-            var path = dialog.SelectedPath.TrimEnd('\\');
-            if (!Directory.Exists(path))
-            {
-                MessageBox.Show(this, "目录不存在或无法访问：" + path, "提示",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-
-            RefreshSources(path);
         }
     }
 
@@ -1110,7 +2110,7 @@ public sealed class MainForm : Form
     private void OpenLog()
     {
         var logPath = _log != null
-            ? _activeOptions?.EffectiveLogFile
+            ? _activePool?.Cache.EffectiveLogFile
             : Path.Combine(_txtCacheDir.Text.Trim(), "logs", "nascache.log");
 
         if (string.IsNullOrWhiteSpace(logPath) || !File.Exists(logPath))
@@ -1139,6 +2139,36 @@ public sealed class MainForm : Form
             return;
         }
 
+        if (_hasPendingChanges && !_closing)
+        {
+            var choice = MessageBox.Show(this,
+                "有尚未应用的设置更改。\r\n\r\n要先保存再退出吗？\r\n" +
+                "选“否”会丢弃这些更改，选“取消”则返回程序。",
+                "退出", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (choice == DialogResult.Cancel)
+            {
+                e.Cancel = true;
+                return;
+            }
+
+            if (choice == DialogResult.Yes)
+            {
+                var pending = BuildPool(out var pendingError);
+                if (pending == null)
+                {
+                    MessageBox.Show(this, pendingError ?? "设置不完整，无法保存。", "无法保存设置",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    e.Cancel = true;
+                    return;
+                }
+
+                _pool = pending;
+                _options = pending.Cache;
+                SaveSettings(pending.Cache);
+                SavePool();
+            }
+        }
+
         if (!_exitRequested && _instance != null)
         {
             var result = MessageBox.Show(this, "虚拟盘仍在使用中，退出会卸载它。确定退出吗？", "退出",
@@ -1163,7 +2193,7 @@ public sealed class MainForm : Form
         }
     }
 
-    // ---------------- 托盘 / 自启 / 预热 ----------------
+    // ================= 托盘 / 自启 / 预热 =================
 
     private void SetupTray()
     {
@@ -1216,14 +2246,14 @@ public sealed class MainForm : Form
 
     private void WarmDirectory()
     {
-        if (_engine == null || _activeOptions == null)
+        if (_router == null || _activePool == null)
         {
             MessageBox.Show(this, "请先挂载虚拟盘，然后再预热目录。", "提示",
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
-        var root = _activeOptions.MountPoint + "\\";
+        var root = _activePool.MountPoint + "\\";
         var initial = root;
         if (!string.IsNullOrWhiteSpace(_prefs.LastWarmPath))
         {
@@ -1233,7 +2263,7 @@ public sealed class MainForm : Form
 
         using var dialog = new FolderBrowserDialog
         {
-            Description = $"选择要预热的目录（在 {_activeOptions.MountPoint}\\ 虚拟盘内选择）",
+            Description = $"选择要预热的目录（在 {_activePool.MountPoint}\\ 虚拟盘内选择）",
             UseDescriptionForTitle = true,
             ShowNewFolderButton = false,
             SelectedPath = initial,
@@ -1243,41 +2273,75 @@ public sealed class MainForm : Form
         var selected = dialog.SelectedPath;
         if (!selected.StartsWith(root, StringComparison.OrdinalIgnoreCase))
         {
-            MessageBox.Show(this, $"请在 {_activeOptions.MountPoint}\\ 虚拟盘内选择目录。", "提示",
+            MessageBox.Show(this, $"请在 {_activePool.MountPoint}\\ 虚拟盘内选择目录。", "提示",
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
         var virtualPath = selected[root.Length..];
-        if (virtualPath.Length == 0) virtualPath = "\\";
         _prefs.LastWarmPath = virtualPath.TrimStart('\\');
         _prefs.Save();
 
-        var engine = _engine;
-        var backendRoot = _activeOptions.BackendPath;
+        var router = _router;
+        var rel = PoolRouter.ToRelative(virtualPath);
+        var records = router.Index.FilesUnder(rel);
+        if (records.Count == 0)
+        {
+            MessageBox.Show(this, "该目录下没有可预热的文件（索引里还没有登记）。", "提示",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         var cts = new CancellationTokenSource();
         _warmCts = cts;
         UpdateButtons();
-        AppendLog($"开始预热 {selected}（后台进行，可点“停止预热”）");
+        AppendLog($"开始预热 {selected}（{records.Count} 个文件，后台进行）");
 
         Task.Run(() =>
         {
             try
             {
-                var lastReport = DateTime.UtcNow;
-                var result = CacheWarmer.Warm(engine, backendRoot, virtualPath, cts.Token, message =>
-                {
-                    var now = DateTime.UtcNow;
-                    if ((now - lastReport).TotalMilliseconds < 500) return;
-                    lastReport = now;
-                    SafeInvoke(() => AppendLog(message));
-                });
+                var buffer = new byte[256 * 1024];
+                long bytes = 0, files = 0, skipped = 0;
+                var started = DateTime.UtcNow;
+                var lastReport = started;
 
-                var skipped = result.SkippedFiles > 0
-                    ? $"，跳过 {result.SkippedFiles} 个大文件（{CacheStatsSnapshot.FormatSize(result.SkippedBytes)}）"
-                    : string.Empty;
+                foreach (var record in records)
+                {
+                    if (cts.IsCancellationRequested) break;
+                    try
+                    {
+                        using var handle = router.OpenRead(record.RelativePath);
+                        long offset = 0;
+                        while (true)
+                        {
+                            var read = handle.Read(offset, buffer, buffer.Length);
+                            if (read <= 0) break;
+                            offset += read;
+                        }
+                        bytes += handle.Length;
+                        files++;
+                    }
+                    catch (PoolException)
+                    {
+                        skipped++;
+                    }
+                    catch (IOException)
+                    {
+                        skipped++;
+                    }
+
+                    var now = DateTime.UtcNow;
+                    if ((now - lastReport).TotalMilliseconds < 500) continue;
+                    lastReport = now;
+                    var progress = $"预热中 {files}/{records.Count}，{CacheStatsSnapshot.FormatSize(bytes)}";
+                    SafeInvoke(() => AppendLog(progress));
+                }
+
+                var elapsed = DateTime.UtcNow - started;
+                var skippedText = skipped > 0 ? $"，跳过 {skipped} 个" : string.Empty;
                 SafeInvoke(() => AppendLog(
-                    $"预热完成：{result.Files} 个文件，{CacheStatsSnapshot.FormatSize(result.Bytes)}{skipped}，用时 {result.Elapsed:mm\\:ss}"));
+                    $"预热完成：{files} 个文件，{CacheStatsSnapshot.FormatSize(bytes)}{skippedText}，用时 {elapsed:mm\\:ss}"));
             }
             catch (OperationCanceledException)
             {
