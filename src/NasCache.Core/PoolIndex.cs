@@ -6,6 +6,9 @@ namespace NasCache.Core;
 /// <summary>池内的一个文件实体：相对路径 + 所在后端 + 基本元数据。</summary>
 public sealed record FileRecord(string RelativePath, string BackendId, long Length, long LastWriteUtcTicks);
 
+/// <summary>索引补齐进度。补齐只在后台进行，前台按需枚举单个目录。</summary>
+public readonly record struct FillProgress(int DirectoriesDone, int FilesKnown, string CurrentDirectory, bool Completed);
+
 /// <summary>
 /// 池的权威索引：相对路径 → 后端。
 /// 目录语义也在这里维护，后端只承载文件实体，因此后端离线不影响目录可见性。
@@ -19,11 +22,26 @@ public sealed class PoolIndex : IDisposable
     private readonly Dictionary<string, HashSet<string>> _children = new(Cmp);
     private readonly HashSet<string> _dirs = new(Cmp) { "" };
     private readonly Dictionary<string, long> _dirTimes = new(Cmp);
+
+    /// <summary>
+    /// 已完整枚举过的「后端 × 目录」。粒度必须到后端，否则一个后端离线时
+    /// 会被误判成"该目录为空"，导致它上面的文件永久不可见。
+    /// </summary>
+    private readonly Dictionary<string, HashSet<string>> _enumerated = new(Cmp);
+
+    /// <summary>
+    /// 后端 Id → 规范化根路径。索引里的每条文件记录只带后端 Id，
+    /// 若 Id 与物理根路径的绑定不记录在案，切换路径或复用 Id 时旧记录会被当成新路径的内容。
+    /// </summary>
+    private readonly Dictionary<string, string> _backendRoots = new(Cmp);
+
     private readonly object _sync = new();
+    private readonly object _appendSync = new();
+    private readonly List<string> _appendBuffer = new();
+    private const int AppendBatch = 256;
 
     private readonly string? _indexFile;
     private bool _disposed;
-    private bool _suppressAppend;
 
     public PoolIndex(string? metadataRoot = null)
     {
@@ -39,9 +57,81 @@ public sealed class PoolIndex : IDisposable
     /// <summary>索引文件是否已经存在。首次运行（或索引被删除）时为 false，需要从后端重建。</summary>
     public bool HasSnapshot => _indexFile != null && File.Exists(_indexFile);
 
+    /// <summary>索引里登记过的「后端 Id → 根路径」绑定。</summary>
+    public IReadOnlyDictionary<string, string> BackendRoots
+    {
+        get { lock (_sync) return new Dictionary<string, string>(_backendRoots, Cmp); }
+    }
+
+    /// <summary>索引记录到的后端 Id 集合（绑定、文件归属、枚举标记三者的并集）。</summary>
+    public IReadOnlyCollection<string> KnownBackendIds()
+    {
+        lock (_sync)
+        {
+            var ids = new HashSet<string>(_backendRoots.Keys, Cmp);
+            foreach (var record in _files.Values) ids.Add(record.BackendId);
+            foreach (var id in _enumerated.Keys) ids.Add(id);
+            return ids;
+        }
+    }
+
+    /// <summary>
+    /// 索引登记的绑定是否与当前配置完全一致（Id 集合相同，且每个 Id 的根路径相同）。
+    /// 没有绑定记录的老索引一律视为不一致，交给调用方重置重建。
+    /// </summary>
+    public bool BackendsMatch(IReadOnlyList<(string Id, string Root)> backends)
+    {
+        lock (_sync)
+        {
+            if (_backendRoots.Count == 0) return false;
+            if (_backendRoots.Count != backends.Count) return false;
+
+            foreach (var (id, root) in backends)
+            {
+                if (!_backendRoots.TryGetValue(id, out var known)) return false;
+                if (!string.Equals(known, NormalizeRoot(root), StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>登记「后端 Id → 根路径」绑定并落盘。用于首次使用或对账一致时刷新绑定。</summary>
+    public void BindBackends(IReadOnlyList<(string Id, string Root)> backends)
+    {
+        lock (_sync)
+        {
+            foreach (var (id, root) in backends) _backendRoots[id] = NormalizeRoot(root);
+        }
+        foreach (var (id, root) in backends)
+        {
+            Append(new IndexOp { Op = "backend", B = id, P = NormalizeRoot(root) });
+        }
+    }
+
+    /// <summary>
+    /// 后端集合或根路径变化时重置索引：清空全部文件归属、枚举标记与绑定，
+    /// 换成新配置的绑定并截断索引文件，之后由后台补齐从后端实际内容重建。
+    /// 宁可重扫，也不能让旧后端的记录残留到新配置里。
+    /// </summary>
+    public void ResetForBackends(IReadOnlyList<(string Id, string Root)> backends)
+    {
+        Reset();
+        TruncateIndexFile();
+        BindBackends(backends);
+        Compact();
+    }
+
+    private static string NormalizeRoot(string? root) => (root ?? string.Empty).TrimEnd('\\');
+
     public int FileCount
     {
         get { lock (_sync) return _files.Count; }
+    }
+
+    /// <summary>已知目录数量（不含根），用于进度显示。</summary>
+    public int DirectoryCount
+    {
+        get { lock (_sync) return Math.Max(0, _dirs.Count - 1); }
     }
 
     public IReadOnlyList<string> Directories
@@ -91,6 +181,64 @@ public sealed class PoolIndex : IDisposable
             return _children.TryGetValue(key, out var set)
                 ? set.OrderBy(n => n, Cmp).ToList()
                 : Array.Empty<string>();
+        }
+    }
+
+    /// <summary>某目录下已被索引登记的直属子目录。</summary>
+    public IReadOnlyList<string> ListChildDirectories(string? relativeDir)
+    {
+        var key = Normalize(relativeDir);
+        lock (_sync)
+        {
+            if (!_children.TryGetValue(key, out var set)) return Array.Empty<string>();
+
+            var result = new List<string>();
+            foreach (var name in set)
+            {
+                var childRel = key.Length == 0 ? name : key + "\\" + name;
+                if (_dirs.Contains(childRel)) result.Add(childRel);
+            }
+            return result;
+        }
+    }
+
+    /// <summary>该后端上的这个目录是否已经完整枚举过。</summary>
+    public bool IsEnumerated(string backendId, string? relativeDir)
+    {
+        var key = Normalize(relativeDir);
+        lock (_sync)
+        {
+            return _enumerated.TryGetValue(backendId, out var set) && set.Contains(key);
+        }
+    }
+
+    /// <summary>标记「后端 × 目录」已枚举。只应在枚举成功（含目录不存在）后调用。</summary>
+    public void MarkEnumerated(string backendId, string? relativeDir)
+    {
+        var key = Normalize(relativeDir);
+        lock (_sync)
+        {
+            if (!_enumerated.TryGetValue(backendId, out var set))
+            {
+                set = new HashSet<string>(Cmp);
+                _enumerated[backendId] = set;
+            }
+            if (!set.Add(key)) return;
+        }
+        Append(new IndexOp { Op = "enum", B = backendId, P = key });
+    }
+
+    /// <summary>该目录是否所有给定后端都已枚举过（用于判断能否跳过补齐）。</summary>
+    public bool IsEnumeratedEverywhere(IEnumerable<string> backendIds, string? relativeDir)
+    {
+        var key = Normalize(relativeDir);
+        lock (_sync)
+        {
+            foreach (var id in backendIds)
+            {
+                if (!_enumerated.TryGetValue(id, out var set) || !set.Contains(key)) return false;
+            }
+            return true;
         }
     }
 
@@ -275,50 +423,250 @@ public sealed class PoolIndex : IDisposable
             _children.Clear();
             _dirs.Clear();
             _dirTimes.Clear();
+            _enumerated.Clear();
+            _backendRoots.Clear();
             _dirs.Add("");
         }
     }
 
-    /// <summary>从后端实际内容重建索引。实体路径 = 后端根 + 相对路径。</summary>
-    public void RebuildFromDisk(IEnumerable<(string BackendId, string Root)> backends, IEnumerable<string>? exclusions = null)
+    private static readonly EnumerationOptions EntryOptions = new()
     {
-        Reset();
-        var skip = exclusions?.ToArray() ?? Array.Empty<string>();
-        _suppressAppend = true;
+        RecurseSubdirectories = false,
+        IgnoreInaccessible = false,
+        ReturnSpecialDirectories = false,
+        AttributesToSkip = FileAttributes.ReparsePoint,
+    };
 
+    private static readonly EnumerationOptions SubtreeOptions = new()
+    {
+        RecurseSubdirectories = true,
+        IgnoreInaccessible = true,
+        ReturnSpecialDirectories = false,
+        AttributesToSkip = FileAttributes.ReparsePoint,
+    };
+
+    /// <summary>
+    /// 递归枚举一整棵子树并写入索引，属性随枚举一起返回。
+    /// 用于后台补齐：一次调用扫完一层目录树，比逐目录请求省掉大量固定开销。
+    /// </summary>
+    public bool ScanSubtree(string backendId, string root, string relativeDir, IReadOnlyList<string>? exclusions = null)
+    {
+        var rel = Normalize(relativeDir);
+        var physical = rel.Length == 0 ? root : Path.Combine(root, rel);
+
+        DirectoryInfo directory;
         try
         {
-            foreach (var (backendId, root) in backends)
+            directory = new DirectoryInfo(physical);
+            if (!directory.Exists)
             {
-                if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
-                var prefix = root.TrimEnd('\\');
+                MarkEnumerated(backendId, rel);
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
 
-                foreach (var dir in SafeEnumerate(root, Directory.EnumerateDirectories, skip))
+        var children = new List<string>();
+        try
+        {
+            foreach (var entry in directory.EnumerateFileSystemInfos("*", SubtreeOptions))
+            {
+                if (exclusions is { Count: > 0 } && PathValidator.IsExcludedName(entry.Name, exclusions)) continue;
+
+                var childRel = ToRelative(root, entry.FullName);
+                if (childRel.Length == 0) continue;
+
+                if (entry is DirectoryInfo)
                 {
-                    var ticks = SafeDirectoryTimeUtcTicks(dir);
-                    AddDirectory(ToRelative(prefix, dir), ticks);
+                    AddDirectory(childRel, SafeEntryTicks(entry));
+                    children.Add(childRel);
+                    continue;
                 }
 
-                foreach (var file in SafeEnumerate(root, Directory.EnumerateFiles, skip))
+                long length = 0, ticks = 0;
+                try
                 {
-                    try
+                    if (entry is FileInfo file)
                     {
-                        var info = new FileInfo(file);
-                        Put(new FileRecord(ToRelative(prefix, file), backendId, info.Length, info.LastWriteTimeUtc.Ticks));
+                        length = file.Length;
+                        ticks = file.LastWriteTimeUtc.Ticks;
                     }
-                    catch (IOException)
-                    {
-                        // 单个文件读属性失败不影响整体重建
-                    }
+                }
+                catch (IOException)
+                {
+                    // 单个文件取属性失败不影响整体
+                }
+
+                Put(new FileRecord(childRel, backendId, length, ticks));
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 网络中断一类：已写入的条目保留，但不标记已枚举，下次整棵重扫（写入是幂等的）。
+            return false;
+        }
+
+        MarkEnumerated(backendId, rel);
+        foreach (var child in children) MarkEnumerated(backendId, child);
+        return true;
+    }
+
+    private static string ToRelative(string prefix, string fullPath)
+    {
+        var rel = fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? fullPath[prefix.Length..]
+            : fullPath;
+        return Normalize(rel);
+    }
+
+    /// <summary>
+    /// 枚举一个目录（单层）并写入索引，属性随枚举一起返回，不额外发请求。
+    /// 返回 true 表示该「后端 × 目录」已被标记为已枚举。
+    /// </summary>
+    public bool ScanDirectory(string backendId, string root, string relativeDir, IReadOnlyList<string>? exclusions = null)
+    {
+        var rel = Normalize(relativeDir);
+        var physical = rel.Length == 0 ? root : Path.Combine(root, rel);
+
+        DirectoryInfo directory;
+        try
+        {
+            directory = new DirectoryInfo(physical);
+            if (!directory.Exists)
+            {
+                // 目录在该后端上不存在：这个后端在这部分就是空的，记为已枚举。
+                MarkEnumerated(backendId, rel);
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
+
+        var entries = new List<FileSystemInfo>();
+        try
+        {
+            foreach (var entry in directory.EnumerateFileSystemInfos("*", EntryOptions))
+                entries.Add(entry);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 目录存在但读不了（权限不足、设备掉线）：不标记，留给下次重试。
+            return false;
+        }
+
+        foreach (var entry in entries)
+        {
+            if (exclusions is { Count: > 0 } && PathValidator.IsExcludedName(entry.Name, exclusions)) continue;
+
+            var childRel = rel.Length == 0 ? entry.Name : rel + "\\" + entry.Name;
+            if (entry is DirectoryInfo)
+            {
+                AddDirectory(childRel, SafeEntryTicks(entry));
+                continue;
+            }
+
+            long length = 0, ticks = 0;
+            try
+            {
+                if (entry is FileInfo file)
+                {
+                    length = file.Length;
+                    ticks = file.LastWriteTimeUtc.Ticks;
+                }
+            }
+            catch (IOException)
+            {
+                // 单个文件取属性失败不影响整体
+            }
+
+            Put(new FileRecord(childRel, backendId, length, ticks));
+        }
+
+        MarkEnumerated(backendId, rel);
+        return true;
+    }
+
+    private static long SafeEntryTicks(FileSystemInfo entry)
+    {
+        try { return entry.LastWriteTimeUtc.Ticks; }
+        catch { return DateTime.UtcNow.Ticks; }
+    }
+
+    /// <summary>
+    /// 后台补齐索引。以「顶层目录」为批次递归扫描：一次调用扫完一整棵子树，
+    /// 既有单遍递归的吞吐，又能在中断后跳过已完成的批次。
+    /// 已标记的「后端 × 目录」直接跳过，所以可中断、可续扫。
+    /// </summary>
+    public int FillFromDisk(
+        IReadOnlyList<(string BackendId, string Root)> backends,
+        IReadOnlyList<string>? exclusions,
+        CancellationToken cancellationToken = default,
+        IProgress<FillProgress>? progress = null,
+        bool reset = false)
+    {
+        if (reset)
+        {
+            Reset();
+            TruncateIndexFile();
+        }
+
+        var batches = 0;
+
+        foreach (var (backendId, root) in backends)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var normalizedRoot = root.TrimEnd('\\');
+            if (string.IsNullOrWhiteSpace(normalizedRoot) || !Directory.Exists(normalizedRoot))
+                continue;
+
+            // 根目录单独扫一层，先拿到顶层目录清单。
+            if (!IsEnumerated(backendId, string.Empty))
+                ScanDirectory(backendId, normalizedRoot, string.Empty, exclusions);
+
+            batches++;
+            progress?.Report(new FillProgress(DirectoryCount, FileCount, string.Empty, false));
+
+            // 再逐个顶层目录递归：目录结构是各后端的并集，每个后端都要对齐整棵树。
+            foreach (var top in ListChildDirectories(string.Empty).ToList())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (IsEnumerated(backendId, top)) continue;
+
+                ScanSubtree(backendId, normalizedRoot, top, exclusions);
+                batches++;
+
+                if (batches % 200 == 0)
+                {
+                    Compact();
+                    progress?.Report(new FillProgress(DirectoryCount, FileCount, top, false));
                 }
             }
         }
-        finally
-        {
-            _suppressAppend = false;
-        }
 
+        FlushAppend();
         Compact();
+        progress?.Report(new FillProgress(DirectoryCount, FileCount, string.Empty, true));
+        return batches;
+    }
+
+    /// <summary>从后端实际内容重建索引（显式维护操作，会清空现有索引）。</summary>
+    public void RebuildFromDisk(IEnumerable<(string BackendId, string Root)> backends, IEnumerable<string>? exclusions = null)
+    {
+        FillFromDisk(backends.ToList(), exclusions?.ToList(), CancellationToken.None, null, reset: true);
+    }
+
+    private void TruncateIndexFile()
+    {
+        if (_indexFile == null) return;
+        FlushAppend();
+        try { File.WriteAllText(_indexFile, string.Empty); }
+        catch (IOException) { /* 写不了就保留旧内容，Compact 会覆盖 */ }
     }
 
     public void Load()
@@ -338,6 +686,10 @@ public sealed class PoolIndex : IDisposable
             {
                 switch (op.Op)
                 {
+                    case "backend":
+                        // 根路径按原值保存：Normalize() 会把 UNC 前导反斜杠去掉，不能复用到路径上。
+                        if (op.B != null) _backendRoots[op.B] = NormalizeRoot(op.P);
+                        break;
                     case "put":
                         EnsureDirectoryLocked(ParentOf(rel));
                         if (_files.TryGetValue(rel, out var existing) && op.B == null)
@@ -365,6 +717,15 @@ public sealed class PoolIndex : IDisposable
                         EnsureDirectoryLocked(rel, op.T > 0 ? op.T : null);
                         _dirTimes[rel] = op.T > 0 ? op.T : DateTime.UtcNow.Ticks;
                         break;
+                    case "enum":
+                        if (op.B == null) break;
+                        if (!_enumerated.TryGetValue(op.B, out var enumSet))
+                        {
+                            enumSet = new HashSet<string>(Cmp);
+                            _enumerated[op.B] = enumSet;
+                        }
+                        enumSet.Add(rel);
+                        break;
                     case "rmdir":
                         _dirs.Remove(rel);
                         _dirTimes.Remove(rel);
@@ -382,9 +743,23 @@ public sealed class PoolIndex : IDisposable
     {
         if (_indexFile == null) return;
 
+        FlushAppend();
+
         var builder = new StringBuilder();
         lock (_sync)
         {
+            // 绑定必须落在快照里，否则下次启动无法判断索引是否还属于这套后端。
+            foreach (var (id, root) in _backendRoots.OrderBy(k => k.Key, Cmp))
+            {
+                builder.AppendLine(JsonSerializer.Serialize(new IndexOp { Op = "backend", B = id, P = root }));
+            }
+            foreach (var (backendId, set) in _enumerated)
+            {
+                foreach (var dir in set.OrderBy(d => d, Cmp))
+                {
+                    builder.AppendLine(JsonSerializer.Serialize(new IndexOp { Op = "enum", B = backendId, P = dir }));
+                }
+            }
             foreach (var dir in _dirs.Where(d => d.Length > 0).OrderBy(d => d, Cmp))
             {
                 var ticks = _dirTimes.TryGetValue(dir, out var t) ? t : 0;
@@ -425,12 +800,6 @@ public sealed class PoolIndex : IDisposable
         }
     }
 
-    private static long SafeDirectoryTimeUtcTicks(string path)
-    {
-        try { return Directory.GetLastWriteTimeUtc(path).Ticks; }
-        catch { return DateTime.UtcNow.Ticks; }
-    }
-
     private void EnsureChildLocked(string parent, string name)
     {
         if (!_children.TryGetValue(parent, out var set))
@@ -443,48 +812,43 @@ public sealed class PoolIndex : IDisposable
 
     private void Append(IndexOp op)
     {
-        if (_indexFile == null || _disposed || _suppressAppend) return;
+        if (_indexFile == null || _disposed) return;
+
+        var line = JsonSerializer.Serialize(op);
+        bool shouldFlush;
+        lock (_appendSync)
+        {
+            _appendBuffer.Add(line);
+            shouldFlush = _appendBuffer.Count >= AppendBatch;
+        }
+        if (shouldFlush) FlushAppend();
+    }
+
+    /// <summary>
+    /// 把缓冲区里的追加记录一次写盘。逐条开关文件在补齐几十万文件时开销很大，
+    /// 批量写入后中断最多丢一批，已扫目录的标记不会回退。
+    /// </summary>
+    public void FlushAppend()
+    {
+        if (_indexFile == null) return;
+
+        string[] lines;
+        lock (_appendSync)
+        {
+            if (_appendBuffer.Count == 0) return;
+            lines = _appendBuffer.ToArray();
+            _appendBuffer.Clear();
+        }
+
         try
         {
             using var stream = new FileStream(_indexFile, FileMode.Append, FileAccess.Write, FileShare.Read);
             using var writer = new StreamWriter(stream, new UTF8Encoding(false));
-            writer.WriteLine(JsonSerializer.Serialize(op));
+            foreach (var line in lines) writer.WriteLine(line);
         }
         catch (IOException)
         {
-            // 索引落盘失败不应阻断文件操作；下次启动会由 RebuildFromDisk 兜底
-        }
-    }
-
-    private static string ToRelative(string prefix, string fullPath)
-    {
-        var rel = fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-            ? fullPath[prefix.Length..]
-            : fullPath;
-        return Normalize(rel);
-    }
-
-    private static IEnumerable<string> SafeEnumerate(
-        string root, Func<string, string, SearchOption, IEnumerable<string>> enumerate, string[] skip)
-    {
-        IEnumerable<string> items;
-        try
-        {
-            items = enumerate(root, "*", SearchOption.AllDirectories);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            yield break;
-        }
-
-        foreach (var item in items)
-        {
-            if (skip.Length > 0)
-            {
-                var name = Path.GetFileName(item);
-                if (PathValidator.IsExcludedName(name, skip)) continue;
-            }
-            yield return item;
+            // 落盘失败不应阻断文件操作；索引可由后端内容重建
         }
     }
 
@@ -492,6 +856,7 @@ public sealed class PoolIndex : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        FlushAppend();
         if (_indexFile != null) Compact();
     }
 

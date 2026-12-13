@@ -112,8 +112,22 @@ public sealed class PoolRouter : IDisposable
 
         _index.Load();
 
-        // 首次运行或索引被删：从后端实际内容重建，保证已有文件立刻可见。
-        if (!_index.HasSnapshot) RebuildIndex();
+        // 索引必须与当前后端配置对账。后端集合变了、或者同一个 Id 换了根路径，
+        // 索引里的旧记录就不再成立——否则会把上一个路径的文件显示到新路径下面。
+        // 不一致时只重置索引元数据（不碰后端任何文件），由后台补齐从后端实际内容重建。
+        // 挂载本身依然不扫描，耗时不随文件数增长。
+        var desired = _order.Select(id => (Id: id, Root: _backends[id].Root)).ToList();
+        if (!_index.BackendsMatch(desired))
+        {
+            var known = _index.KnownBackendIds();
+            _index.ResetForBackends(desired);
+            _log.Warn(known.Count == 0
+                ? "首次建立索引绑定，索引将在后台补齐。"
+                : $"后端配置与索引不一致（索引里是 {string.Join("、", known)}），已重置索引并将在后台重建。");
+        }
+
+        // 挂载不再扫描后端：索引缺失的部分由后台补齐，前台按需枚举单个目录。
+        // 这样挂载耗时与文件数、目录数都无关，SMB 上也不会卡住界面。
 
         ProbeAll();
 
@@ -123,13 +137,136 @@ public sealed class PoolRouter : IDisposable
 
     // ---------- 健康探测 ----------
 
-    /// <summary>从后端实际内容重建索引（索引只做加速，磁盘才是事实来源）。</summary>
-    public void RebuildIndex()
+    /// <summary>显式重建索引（维护操作）。会清空索引并全量重扫，不要在挂载路径上调用。</summary>
+    public void RebuildIndex(CancellationToken cancellationToken = default, IProgress<FillProgress>? progress = null)
     {
         var backends = _order.Select(id => (_backends[id].Id, _backends[id].Root)).ToList();
-        _index.RebuildFromDisk(backends, _options.Exclusions);
-        _index.Compact();
-        _log.Info($"索引已从后端重建：{_index.FileCount} 个文件，{_index.Directories.Count} 个目录");
+        _index.FillFromDisk(backends, _options.Exclusions.ToList(), cancellationToken, progress, reset: true);
+        _log.Info($"索引已从后端重建：{_index.DirectoryCount} 个目录，{_index.FileCount} 个文件");
+    }
+
+    /// <summary>把索引里尚未枚举的「后端 × 目录」在后台补齐。可取消、可续扫。</summary>
+    public int FillMissing(CancellationToken cancellationToken = default, IProgress<FillProgress>? progress = null)
+    {
+        var backends = _order.Select(id => (_backends[id].Id, _backends[id].Root)).ToList();
+        var batches = _index.FillFromDisk(backends, _options.Exclusions.ToList(), cancellationToken, progress);
+        _log.Info($"索引补齐完成：{_index.DirectoryCount} 个目录（{batches} 批），共 {_index.FileCount} 个文件");
+        return batches;
+    }
+
+    /// <summary>索引里还有多少「后端 × 目录」没有枚举过。</summary>
+    public int CountMissing()
+    {
+        var missing = 0;
+        foreach (var id in _order)
+        {
+            foreach (var dir in _index.Directories)
+            {
+                if (!_index.IsEnumerated(id, dir)) missing++;
+            }
+        }
+        return missing;
+    }
+
+    /// <summary>
+    /// 按需枚举一个目录：只枚举还没扫过的在线后端，每个目录至少一次往返。
+    /// 重复调用会被去重，失败（权限/掉线）不标记，下次访问再试。
+    /// </summary>
+    public void EnsureEnumerated(string? relativeDir)
+    {
+        var rel = ToRelative(relativeDir);
+        if (rel.Length > 0 && !_index.ContainsDirectory(rel)) return;
+
+        List<BackendRuntime>? pending = null;
+        foreach (var id in _order)
+        {
+            var runtime = _backends[id];
+            if (!runtime.Online) continue;
+            if (_index.IsEnumerated(runtime.Id, rel)) continue;
+            (pending ??= new List<BackendRuntime>()).Add(runtime);
+        }
+
+        if (pending == null) return;
+
+        foreach (var runtime in pending)
+        {
+            if (_index.IsEnumerated(runtime.Id, rel)) continue;
+            var id = runtime.Id;
+            EnsureOnce(id + "|" + rel, () => _index.ScanDirectory(id, runtime.Root, rel, _options.Exclusions));
+        }
+    }
+
+    /// <summary>目录是否已知（未知时先逐级枚举父目录，把目录登记进索引）。</summary>
+    public bool EnsureDirectoryKnown(string? dokanPath)
+    {
+        var rel = ToRelative(dokanPath);
+        if (rel.Length == 0)
+        {
+            EnsureEnumerated(string.Empty);
+            return true;
+        }
+
+        EnsurePathEnumerated(rel);
+        return _index.ContainsDirectory(rel);
+    }
+
+    /// <summary>
+    /// 从根开始逐级枚举到目标目录：索引里可能有中间层还没登记，
+    /// 只枚举最后一层是发现不了它们的。已知且都已枚举时走快速路径。
+    /// </summary>
+    public void EnsurePathEnumerated(string? relativeDir)
+    {
+        var key = ToRelative(relativeDir);
+        if (key.Length == 0)
+        {
+            EnsureEnumerated(string.Empty);
+            return;
+        }
+
+        if (_index.ContainsDirectory(key) && AllBackendsEnumerated(key)) return;
+
+        // 根目录必须先枚举，否则第一级子目录根本不在索引里。
+        EnsureEnumerated(string.Empty);
+
+        var current = string.Empty;
+        foreach (var segment in key.Split('\\'))
+        {
+            current = current.Length == 0 ? segment : current + "\\" + segment;
+            if (!_index.ContainsDirectory(current)) return;
+            EnsureEnumerated(current);
+        }
+    }
+
+    private bool AllBackendsEnumerated(string relativeDir)
+    {
+        foreach (var id in _order)
+        {
+            var runtime = _backends[id];
+            if (!runtime.Online) continue;
+            if (!_index.IsEnumerated(runtime.Id, relativeDir)) return false;
+        }
+        return true;
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<bool>> _enumerating =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>同一个「后端 × 目录」同时只允许一个线程去枚举，其余等待同一结果。</summary>
+    private void EnsureOnce(string key, Func<bool> action)
+    {
+        var lazy = _enumerating.GetOrAdd(key, _ => new Lazy<bool>(action, System.Threading.LazyThreadSafetyMode.ExecutionAndPublication));
+        try
+        {
+            _ = lazy.Value;
+        }
+        catch
+        {
+            // 枚举抛异常：不标记该目录，下次访问再试
+        }
+        finally
+        {
+            _enumerating.TryRemove(key, out _);
+        }
     }
 
     public void ProbeAll()
@@ -200,6 +337,12 @@ public sealed class PoolRouter : IDisposable
         var rel = ToRelative(dokanPath);
         if (rel.Length == 0) return null;
         var record = _index.TryGet(rel);
+        if (record == null)
+        {
+            // 索引可能还没扫到这个目录：按需枚举父目录后再查一次。
+            EnsurePathEnumerated(PoolIndex.ParentOf(rel));
+            record = _index.TryGet(rel);
+        }
         if (record == null) return null;
         if (!_backends.TryGetValue(record.BackendId, out var runtime)) return null;
         return new ResolvedFile(rel, runtime, Combine(runtime.Root, rel), record);
@@ -218,6 +361,10 @@ public sealed class PoolRouter : IDisposable
     public bool DirectoryExists(string? dokanPath)
     {
         var rel = ToRelative(dokanPath);
+        if (rel.Length == 0) return true;
+        if (_index.ContainsDirectory(rel)) return true;
+        if (_index.TryGet(rel) != null) return false;
+        EnsurePathEnumerated(PoolIndex.ParentOf(rel));
         return _index.ContainsDirectory(rel);
     }
 
@@ -225,7 +372,15 @@ public sealed class PoolRouter : IDisposable
     {
         var rel = ToRelative(dokanPath);
         if (rel.Length > 0 && !_index.ContainsDirectory(rel))
-            throw new PoolException(PoolError.PathNotFound, $"目录不存在：{dokanPath}");
+        {
+            EnsurePathEnumerated(PoolIndex.ParentOf(rel));
+            if (!_index.ContainsDirectory(rel))
+                throw new PoolException(PoolError.PathNotFound, $"目录不存在：{dokanPath}");
+        }
+
+        // 这个目录还没枚举过就现场枚举一次（每个在线后端一次往返），
+        // 让用户浏览任何目录都不必等待全量扫描。
+        EnsureEnumerated(rel);
 
         var result = new List<PoolEntry>();
         foreach (var name in _index.ListNames(rel))
@@ -249,6 +404,8 @@ public sealed class PoolRouter : IDisposable
     {
         var rel = ToRelative(dokanPath);
         if (rel.Length == 0) return;
+
+        EnsurePathEnumerated(PoolIndex.ParentOf(rel));
         if (_index.TryGet(rel) != null)
             throw new PoolException(PoolError.AlreadyExists, $"同名文件已存在：{dokanPath}");
         _index.AddDirectory(rel);
@@ -258,8 +415,11 @@ public sealed class PoolRouter : IDisposable
     {
         var rel = ToRelative(dokanPath);
         if (rel.Length == 0) throw new PoolException(PoolError.AccessDenied, "不能删除虚拟盘根目录。");
-        if (!_index.ContainsDirectory(rel))
+        if (!EnsureDirectoryKnown(rel))
             throw new PoolException(PoolError.PathNotFound, $"目录不存在：{dokanPath}");
+
+        // 先补齐内容，否则「目录里有没有东西」只能看到索引里已有的一半。
+        EnsureEnumerated(rel);
 
         // 目录里只剩文件在索引里登记，所以由索引判断是否为空。
         if (!_index.RemoveDirectory(rel))
@@ -319,6 +479,14 @@ public sealed class PoolRouter : IDisposable
         if (rel.Length == 0) throw new PoolException(PoolError.AccessDenied, "不能写虚拟盘根目录。");
 
         var existing = _index.TryGet(rel);
+        if (existing == null)
+        {
+            // 索引可能还没扫到这个目录。必须先补一次再决定「新建」，
+            // 否则会把别的后端上已存在的同名文件当成新文件，造成两份副本。
+            EnsurePathEnumerated(PoolIndex.ParentOf(rel));
+            existing = _index.TryGet(rel);
+        }
+
         if (existing != null)
         {
             var runtime = RequireBackend(existing.BackendId);
@@ -383,8 +551,9 @@ public sealed class PoolRouter : IDisposable
         {
             throw new PoolException(PoolError.PathNotFound, $"后端目录不存在：{physicalPath}", ex);
         }
-        catch (IOException ex) when ((ex.HResult & 0xFFFF) == 183)
+        catch (IOException ex) when ((ex.HResult & 0xFFFF) is 183 or 80)
         {
+            // ERROR_ALREADY_EXISTS(183) / ERROR_FILE_EXISTS(80)：CreateNew 撞到已有文件
             throw new PoolException(PoolError.AlreadyExists, $"同名文件已存在：{rel}", ex);
         }
         catch (IOException ex) when ((ex.HResult & 0xFFFF) is 32 or 33)
@@ -674,7 +843,13 @@ public sealed class PoolRouter : IDisposable
 
     public bool TryGetRecord(string? dokanPath, out FileRecord? record)
     {
-        record = _index.TryGet(ToRelative(dokanPath));
+        var rel = ToRelative(dokanPath);
+        record = _index.TryGet(rel);
+        if (record == null)
+        {
+            EnsurePathEnumerated(PoolIndex.ParentOf(rel));
+            record = _index.TryGet(rel);
+        }
         return record != null;
     }
 

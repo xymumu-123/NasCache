@@ -93,6 +93,8 @@ public sealed class MainForm : Form
     private PoolOptions _pool = new();
     private CacheOptions _options = new();
     private CancellationTokenSource? _warmCts;
+    private CancellationTokenSource? _fillCts;
+    private string? _fillStatus;
     private UiPrefs _prefs = new();
     private readonly bool _autoStart;
     private bool _exitRequested;
@@ -1142,10 +1144,17 @@ public sealed class MainForm : Form
             return;
         }
 
+        // 同一路径只能加一次：后端 Id 由路径派生，重复添加会得到相同的 Id。
+        if (_pool.Backends.Any(b => string.Equals(PathValidator.Normalize(b.Path), path, StringComparison.OrdinalIgnoreCase)))
+        {
+            MessageBox.Show(this, "这个路径已经在后端列表里了。", "无法添加后端",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         var kind = BackendClassifier.Detect(path);
         var backend = new BackendOptions
         {
-            Id = NextBackendId(),
             Path = path,
             Kind = kind,
             ReadOnly = kind is BackendKind.Network or BackendKind.Usb,
@@ -1158,15 +1167,6 @@ public sealed class MainForm : Form
         UpdateButtons();
         _txtBackendInput.Clear();
         AppendLog($"已添加后端：{backend.Path}（{KindText(kind, path)}，{(backend.ReadOnly ? "只读" : "读写")}）");
-    }
-
-    private string NextBackendId()
-    {
-        for (var i = 1; ; i++)
-        {
-            var id = "b" + i;
-            if (_pool.Backends.All(b => !string.Equals(b.Id, id, StringComparison.OrdinalIgnoreCase))) return id;
-        }
     }
 
     private void RemoveSelectedBackend()
@@ -1757,6 +1757,8 @@ public sealed class MainForm : Form
             RefreshBackendList();
             MarkApplied();
             UpdateButtons();
+
+            StartIndexFill(router);
             UpdateStatus();
 
             AppendLog($"已挂载 {pool.MountPoint}\\ → {string.Join(" + ", pool.Backends.Select(b => b.Path))}");
@@ -1793,6 +1795,50 @@ public sealed class MainForm : Form
     private static string PlacementText(PlacementPolicy policy) =>
         policy == PlacementPolicy.MostFree ? "选剩余最多" : "顺序填充";
 
+    /// <summary>
+    /// 索引在后台补齐，挂载本身不等扫描；界面只显示进度，卸载时取消。
+    /// 未补齐时浏览某个目录会现场枚举那一个目录，不必等全量完成。
+    /// </summary>
+    private void StartIndexFill(PoolRouter router)
+    {
+        try { _fillCts?.Cancel(); } catch { /* ignore */ }
+
+        var cts = new CancellationTokenSource();
+        _fillCts = cts;
+        _fillStatus = "索引后台补齐中…";
+
+        var progress = new Progress<FillProgress>(p =>
+        {
+            if (cts.IsCancellationRequested || !ReferenceEquals(_router, router)) return;
+            _fillStatus = p.Completed
+                ? $"索引就绪（{p.FilesKnown} 个文件）"
+                : $"索引补齐中 {p.DirectoriesDone} 个目录 / {p.FilesKnown} 个文件";
+            UpdateStatus();
+        });
+
+        Task.Run(() =>
+        {
+            try
+            {
+                router.FillMissing(cts.Token, progress);
+            }
+            catch (OperationCanceledException)
+            {
+                // 卸载时正常退出
+            }
+            catch (Exception ex)
+            {
+                if (cts.IsCancellationRequested) return;
+                SafeInvoke(() =>
+                {
+                    _fillStatus = "索引补齐中断";
+                    AppendLog("索引补齐中断：" + ex.Message);
+                    UpdateStatus();
+                });
+            }
+        });
+    }
+
     private void UnmountByUser()
     {
         if (_instance == null) return;
@@ -1805,6 +1851,9 @@ public sealed class MainForm : Form
     private void Unmount()
     {
         try { _warmCts?.Cancel(); } catch { /* ignore */ }
+        try { _fillCts?.Cancel(); } catch { /* ignore */ }
+        _fillCts = null;
+        _fillStatus = null;
         try { _instance?.Dispose(); } catch (Exception ex) { AppendLog("卸载异常：" + ex.Message); }
         _instance = null;
 
@@ -1921,6 +1970,7 @@ public sealed class MainForm : Form
 
         _lblStatus.Text = $"状态：已挂载 {_activePool.MountPoint}\\ → {_router.Backends.Count} 个后端" +
                           (offline > 0 ? $"（{offline} 个离线，请检查存储设备）" : string.Empty) +
+                          (_fillStatus != null ? "｜" + _fillStatus : string.Empty) +
                           (_hasPendingChanges ? "｜设置已修改，需重新挂载生效" : string.Empty);
         _lblHit.Text = $"命中率：{stats.HitRate:P1}";
         _lblRead.Text = $"读取量：{CacheStatsSnapshot.FormatSize(stats.ReadBytes)}";

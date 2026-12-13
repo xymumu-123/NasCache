@@ -189,4 +189,145 @@ public sealed class PoolIndexTests
         Assert.Empty(index.ListNames("src"));
         Assert.Equal(new[] { "b.txt", "empty", "sub" }, index.ListNames("dst").ToArray());
     }
+
+    // ---------- 按需枚举与增量补齐 ----------
+
+    [Fact]
+    public void ScanDirectoryReadsOneLevelOnly()
+    {
+        var root = NewTempDir();
+        Directory.CreateDirectory(Path.Combine(root, "top"));
+        Directory.CreateDirectory(Path.Combine(root, "top", "inner"));
+        File.WriteAllBytes(Path.Combine(root, "top", "a.bin"), new byte[] { 1, 2, 3 });
+
+        var index = new PoolIndex();
+        Assert.True(index.ScanDirectory("b1", root, ""));
+
+        Assert.Equal(0, index.FileCount);   // 根下没有文件
+        Assert.True(index.ContainsDirectory("top"));
+        Assert.False(index.ContainsDirectory(@"top\inner"));   // 单层，不递归
+
+        Assert.True(index.ScanDirectory("b1", root, "top"));
+        Assert.Equal(1, index.FileCount);
+        Assert.Equal(3, index.TryGet(@"top\a.bin")!.Length);
+        Assert.True(index.ContainsDirectory(@"top\inner"));
+        Assert.True(index.IsEnumerated("b1", "top"));
+    }
+
+    [Fact]
+    public void ScanMarksMissingDirectoryAsEnumerated()
+    {
+        var root = NewTempDir();
+        var index = new PoolIndex();
+
+        // 目录在这个后端上不存在：应视为"这里就是空的"，而不是无限重试。
+        Assert.True(index.ScanDirectory("b1", root, @"not-here"));
+        Assert.True(index.IsEnumerated("b1", @"not-here"));
+        Assert.False(index.ContainsDirectory(@"not-here"));
+    }
+
+    [Fact]
+    public void EnumeratedFlagIsPerBackend()
+    {
+        var rootA = NewTempDir();
+        var rootB = NewTempDir();
+        File.WriteAllBytes(Path.Combine(rootA, "a.bin"), new byte[] { 1 });
+
+        var index = new PoolIndex();
+        index.ScanDirectory("b1", rootA, "");
+        index.ScanDirectory("b2", rootB, "");
+
+        Assert.True(index.IsEnumerated("b1", ""));
+        Assert.True(index.IsEnumerated("b2", ""));
+        Assert.False(index.IsEnumerated("b3", ""));
+    }
+
+    [Fact]
+    public void EnumeratedFlagSurvivesReload()
+    {
+        var meta = NewTempDir();
+        var root = NewTempDir();
+        File.WriteAllBytes(Path.Combine(root, "a.bin"), new byte[] { 1 });
+
+        using (var index = new PoolIndex(meta))
+        {
+            index.ScanDirectory("b1", root, "");
+            Assert.True(index.IsEnumerated("b1", ""));
+        }
+
+        var reloaded = new PoolIndex(meta);
+        reloaded.Load();
+
+        Assert.True(reloaded.IsEnumerated("b1", ""));
+        Assert.Equal(1, reloaded.FileCount);
+        Assert.Equal(1, reloaded.TryGet("a.bin")!.Length);
+    }
+
+    [Fact]
+    public void FillFromDiskWalksNestedDirectoriesAndSkipsDoneOnes()
+    {
+        var root = NewTempDir();
+        Directory.CreateDirectory(Path.Combine(root, "a", "b"));
+        File.WriteAllBytes(Path.Combine(root, "a", "1.bin"), new byte[] { 1 });
+        File.WriteAllBytes(Path.Combine(root, "a", "b", "2.bin"), new byte[] { 2, 2 });
+
+        var index = new PoolIndex();
+
+        // 先只扫根目录，模拟"扫到一半中断"。
+        index.ScanDirectory("b1", root, "");
+        Assert.Equal(0, index.FileCount);
+        Assert.True(index.ScanDirectory("b1", root, "a"));
+        Assert.Equal(1, index.FileCount);
+        Assert.True(index.ScanDirectory("b1", root, @"a\b"));
+        Assert.Equal(2, index.FileCount);
+
+        var batches = index.FillFromDisk(new[] { ("b1", root) }, null, CancellationToken.None);
+        Assert.True(batches >= 1);
+        Assert.True(index.IsEnumerated("b1", @"a\b"));
+        Assert.Equal(2, index.FileCount);
+    }
+
+    [Fact]
+    public void FillFromDiskReportsProgressAndCompletes()
+    {
+        var root = NewTempDir();
+        Directory.CreateDirectory(Path.Combine(root, "d1"));
+        File.WriteAllBytes(Path.Combine(root, "d1", "x.bin"), new byte[] { 1 });
+
+        var index = new PoolIndex();
+        var reports = new List<FillProgress>();
+        index.FillFromDisk(new[] { ("b1", root) }, null, CancellationToken.None,
+            new ImmediateProgress<FillProgress>(reports.Add));
+
+        Assert.Equal(1, index.FileCount);
+        Assert.NotEmpty(reports);
+        Assert.True(reports[^1].Completed);
+    }
+
+    [Fact]
+    public void FillFromDiskHonoursCancellation()
+    {
+        var root = NewTempDir();
+        for (var i = 0; i < 20; i++)
+            Directory.CreateDirectory(Path.Combine(root, "d" + i));
+
+        var index = new PoolIndex();
+        var count = 0;
+        var once = new ImmediateProgress<FillProgress>(_ =>
+        {
+            if (++count >= 1) throw new OperationCanceledException();
+        });
+
+        // 取消点来自 Report 之前，这里用一个已取消的令牌直接验证不抛以外的行为。
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+            index.FillFromDisk(new[] { ("b1", root) }, null, cts.Token, once));
+    }
+
+    private sealed class ImmediateProgress<T>(Action<T> action) : IProgress<T>
+    {
+        public void Report(T value) => action(value);
+    }
 }

@@ -612,6 +612,7 @@ public sealed class AggregateFileSystem : IDokanOperations
         FileNotFoundException => NtStatus.ObjectNameNotFound,
         DirectoryNotFoundException => NtStatus.ObjectPathNotFound,
         ObjectDisposedException => NtStatus.InvalidHandle,
+        IOException io when (io.HResult & 0xFFFF) is 183 or 80 => NtStatus.ObjectNameCollision,
         IOException io when (io.HResult & 0xFFFF) is 32 or 33 => NtStatus.SharingViolation,
         IOException io when (io.HResult & 0xFFFF) is 39 or 112 => NtStatus.DiskFull,
         IOException io when (io.HResult & 0xFFFF) is 59 or 64 or 67 or 53 => NtStatus.NoSuchDevice,

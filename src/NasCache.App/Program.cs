@@ -8,7 +8,7 @@ namespace NasCache.App;
 internal static class Program
 {
     private const string ProductName = "NasCache";
-    private const string ProductVersion = "v0.3.0";
+    private const string ProductVersion = "v0.3.2";
     private const string DefaultConfigName = "nascache.json";
 
     private static readonly HashSet<string> Commands = new(StringComparer.OrdinalIgnoreCase)
@@ -89,6 +89,14 @@ internal static class Program
 
         PrintBanner(pool, configPath);
 
+        if (pool.Backends.Count == 0)
+        {
+            log.Error("没有配置任何后端目录");
+            Console.Error.WriteLine("没有配置任何后端目录。");
+            Console.Error.WriteLine("用 --backend=<路径> 指定至少一个后端，或先在 GUI 里添加后端再挂载。");
+            return 2;
+        }
+
         var unreachable = pool.Backends.Where(b => !Directory.Exists(b.Path)).ToList();
         if (unreachable.Count > 0)
         {
@@ -146,6 +154,30 @@ internal static class Program
             Console.WriteLine($"策略 {pool.Placement}，缓存目录 {pool.CacheRoot}，" +
                               $"SSD 上限 {pool.Cache.SsdCacheSizeGb:0.#} GB，RAM 缓存 " +
                               $"{(pool.Cache.RamCacheEnabled ? pool.Cache.RamCacheSizeMb + " MB" : "关闭")}");
+
+            // 索引在后台补齐，挂载本身不等扫描；浏览未扫到的目录时会现场枚举。
+            using var fillCts = new CancellationTokenSource();
+            if (!cli.Has("no-fill"))
+            {
+                var verbose = !cli.Has("quiet");
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        router.FillMissing(fillCts.Token, new Progress<FillProgress>(p =>
+                        {
+                            if (!verbose) return;
+                            if (p.Completed)
+                                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 索引补齐完成：{p.DirectoriesDone} 个目录，{p.FilesKnown} 个文件");
+                            else if (p.DirectoriesDone % 200 == 0)
+                                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] 索引补齐中：{p.DirectoriesDone} 个目录，{p.FilesKnown} 个文件（{p.CurrentDirectory}）");
+                        }));
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex) { log.Warn($"索引补齐中断：{ex.Message}"); }
+                });
+            }
+
             Console.WriteLine("按 Ctrl+C 卸载并退出。");
 
             var exitAfterSeconds = ParseInt(cli.Get("exit-after"), 0);
@@ -156,6 +188,8 @@ internal static class Program
             {
                 stop.Wait(500);
             }
+
+            try { fillCts.Cancel(); } catch (ObjectDisposedException) { }
         }
 
         SavePoolStats(router, pool.CacheRoot);
@@ -364,10 +398,11 @@ internal static class Program
         router.Initialize();
 
         var backends = router.Backends.Select(b => (b.Id, b.Root)).ToList();
-        router.Index.RebuildFromDisk(backends, pool.Exclusions);
+        router.Index.FillFromDisk(backends, pool.Exclusions.ToList(),
+            CancellationToken.None, null, reset: true);
         router.Index.Compact();
 
-        Console.WriteLine($"索引已重建：{router.Index.FileCount} 个文件，{router.Index.Directories.Count} 个目录。");
+        Console.WriteLine($"索引已重建：{router.Index.DirectoryCount} 个目录，{router.Index.FileCount} 个文件。");
         return 0;
     }
 

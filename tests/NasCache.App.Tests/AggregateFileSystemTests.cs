@@ -14,6 +14,8 @@ public sealed class AggregateFileSystemTests : IDisposable
     private readonly string _root;
     private readonly string _backendA;
     private readonly string _backendB;
+    private readonly string _idA;
+    private readonly string _idB;
     private readonly string _cache;
     private readonly string _meta;
     private readonly Log _log = new(null, LogLevel.Error, false);
@@ -23,6 +25,9 @@ public sealed class AggregateFileSystemTests : IDisposable
         _root = Path.Combine(Path.GetTempPath(), "nascache-pool-tests", Guid.NewGuid().ToString("N"));
         _backendA = Path.Combine(_root, "A");
         _backendB = Path.Combine(_root, "B");
+        // 后端 Id 由规范化路径派生，测试里用同一算法取真实 Id。
+        _idA = PoolOptions.BackendIdFor(_backendA);
+        _idB = PoolOptions.BackendIdFor(_backendB);
         _cache = Path.Combine(_root, "cache");
         _meta = Path.Combine(_root, "meta");
         Directory.CreateDirectory(_backendA);
@@ -53,8 +58,8 @@ public sealed class AggregateFileSystemTests : IDisposable
                 StatsIntervalSeconds = 3600,
             },
         };
-        options.Backends.Add(new BackendOptions { Id = "A", Path = _backendA, Kind = BackendKind.Local });
-        options.Backends.Add(new BackendOptions { Id = "B", Path = _backendB, Kind = BackendKind.Local });
+        options.Backends.Add(new BackendOptions { Path = _backendA, Kind = BackendKind.Local });
+        options.Backends.Add(new BackendOptions { Path = _backendB, Kind = BackendKind.Local });
         configure?.Invoke(options);
         options.Normalize();
         return options;
@@ -70,11 +75,16 @@ public sealed class AggregateFileSystemTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// 构造一个已挂载的池。默认会把索引补齐一次，等价于后台扫描完成后的稳定状态；
+    /// 需要验证「索引尚未建立」的按需行为时传 fill: false。
+    /// </summary>
     private Pool CreatePool(Action<PoolOptions>? configure = null, Func<string, bool>? probe = null,
-        Func<string, (long Free, long Total)>? space = null)
+        Func<string, (long Free, long Total)>? space = null, bool fill = true)
     {
         var router = new PoolRouter(NewOptions(configure), _log, probe, space ?? (_ => (100L * 1024 * 1024 * 1024, 200L * 1024 * 1024 * 1024)));
         router.Initialize();
+        if (fill) router.FillMissing();
         return new Pool { Router = router, Fs = new AggregateFileSystem(router, _log) };
     }
 
@@ -178,7 +188,7 @@ public sealed class AggregateFileSystemTests : IDisposable
         Assert.True(File.Exists(Path.Combine(_backendA, "games", "new.bin")));
         Assert.False(File.Exists(Path.Combine(_backendB, "games", "new.bin")));
         Assert.True(pool.Router.TryGetRecord("\\games\\new.bin", out var record));
-        Assert.Equal("A", record!.BackendId);
+        Assert.Equal(_idA, record!.BackendId);
         Assert.Equal(2, record.Length);
     }
 
@@ -227,7 +237,7 @@ public sealed class AggregateFileSystemTests : IDisposable
 
         Assert.True(File.Exists(Path.Combine(_backendB, "dir", "b.txt")));
         Assert.False(File.Exists(Path.Combine(_backendB, "dir", "a.txt")));
-        Assert.Equal("B", pool.Router.Locate("\\dir\\b.txt")!.Backend.Id);
+        Assert.Equal(_idB, pool.Router.Locate("\\dir\\b.txt")!.Backend.Id);
     }
 
     [Fact]
@@ -291,5 +301,99 @@ public sealed class AggregateFileSystemTests : IDisposable
         Assert.Equal(NtStatus.Success, pool.Fs.GetDiskFreeSpace(out var free, out var total, out _, new MockDokanFileInfo()));
         Assert.Equal(400, free);
         Assert.Equal(600, total);
+    }
+
+    // ---------- 索引按需补齐 ----------
+
+    [Fact]
+    public void MountDoesNotScanBackendContent()
+    {
+        for (var i = 0; i < 200; i++)
+            WriteBackendFile(Path.Combine(_backendA, "many", $"f{i:D4}.bin"), new byte[] { 1 });
+
+        using var pool = CreatePool(fill: false);
+
+        // 挂载时一个文件都不该被读进索引：扫描已经从挂载路径上摘掉了。
+        Assert.Equal(0, pool.Router.Index.FileCount);
+        Assert.Empty(pool.Router.Index.Directories);
+    }
+
+    [Fact]
+    public void ListingUnscannedDirectoryEnumeratesJustThatDirectory()
+    {
+        WriteBackendFile(Path.Combine(_backendA, "games", "a.bin"), new byte[] { 1, 2, 3 });
+        WriteBackendFile(Path.Combine(_backendB, "games", "sub", "b.bin"), new byte[] { 4 });
+
+        using var pool = CreatePool(fill: false);
+        Assert.Equal(0, pool.Router.Index.FileCount);
+
+        Assert.Equal(NtStatus.Success, pool.Fs.FindFiles("\\games", out var entries, new MockDokanFileInfo()));
+        Assert.Contains(entries, e => e.FileName == "a.bin");
+        Assert.Contains(entries, e => e.FileName == "sub");
+
+        // 只枚举了 games 这一层，sub 的内容还没进去。
+        Assert.Equal(1, pool.Router.Index.FileCount);
+
+        Assert.Equal(NtStatus.Success, pool.Fs.FindFiles("\\games\\sub", out var subEntries, new MockDokanFileInfo()));
+        Assert.Contains(subEntries, e => e.FileName == "b.bin");
+        Assert.Equal(2, pool.Router.Index.FileCount);
+    }
+
+    [Fact]
+    public void OpeningFileInUnscannedDirectoryFindsItOnAnyBackend()
+    {
+        WriteBackendFile(Path.Combine(_backendB, "deep", "nested", "a.txt"), new byte[] { 9, 8 });
+        using var pool = CreatePool(fill: false);
+
+        var info = new MockDokanFileInfo();
+        Assert.Equal(NtStatus.Success, pool.Fs.CreateFile("\\deep\\nested\\a.txt", DokanAccess.ReadData,
+            FileShare.Read, FileMode.Open, FileOptions.None, FileAttributes.Normal, info));
+        Assert.Equal(new byte[] { 9, 8 }, ReadAll(pool.Fs, "\\deep\\nested\\a.txt", info));
+
+        pool.Fs.Cleanup("\\deep\\nested\\a.txt", info);
+        pool.Fs.CloseFile("\\deep\\nested\\a.txt", info);
+    }
+
+    [Fact]
+    public void CreateNewInUnscannedDirectoryRejectsFileOnOtherBackend()
+    {
+        WriteBackendFile(Path.Combine(_backendB, "dir", "a.txt"), new byte[] { 1 });
+        using var pool = CreatePool(fill: false);
+
+        var status = pool.Fs.CreateFile("\\dir\\a.txt", DokanAccess.WriteData, FileShare.ReadWrite,
+            FileMode.CreateNew, FileOptions.None, FileAttributes.Normal, new MockDokanFileInfo());
+
+        // 索引里还没有它，但不能因此当成新文件写到别的后端去，否则会出现两份。
+        Assert.Equal(NtStatus.ObjectNameCollision, status);
+        Assert.False(File.Exists(Path.Combine(_backendA, "dir", "a.txt")));
+    }
+
+    [Fact]
+    public void FillSkipsDirectoriesThatWereAlreadyEnumerated()
+    {
+        WriteBackendFile(Path.Combine(_backendA, "dir", "a.txt"), new byte[] { 1 });
+
+        using (var first = new PoolRouter(NewOptions(), _log))
+        {
+            first.Initialize();
+            first.FillMissing();
+            Assert.True(first.Index.IsEnumerated(_idA, ""));
+            Assert.True(first.Index.IsEnumerated(_idA, "dir"));
+            Assert.Equal(1, first.Index.FileCount);
+        }
+
+        // 后端上凭空多出一个文件：已枚举过的目录不会被重扫，所以它不该悄悄进索引。
+        WriteBackendFile(Path.Combine(_backendA, "dir", "external.txt"), new byte[] { 2 });
+
+        using var second = new PoolRouter(NewOptions(), _log);
+        second.Initialize();
+        second.FillMissing();
+
+        Assert.Equal(1, second.Index.FileCount);
+
+        // 已枚举过的目录不会重扫，所以后端上的外部写入不会自动出现（设计上禁止外部写入，
+        // 需要时用 rebuild 显式导入）。
+        second.EnsureEnumerated("dir");
+        Assert.Equal(1, second.Index.FileCount);
     }
 }

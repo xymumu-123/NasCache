@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -137,7 +139,6 @@ public sealed class PoolOptions
         {
             pool.Backends.Add(new BackendOptions
             {
-                Id = "b1",
                 Path = legacy.BackendPath,
                 ReadOnly = legacy.ReadOnly,
                 Kind = legacy.BackendPath.StartsWith(@"\\", StringComparison.Ordinal)
@@ -147,6 +148,18 @@ public sealed class PoolOptions
         }
         pool.Normalize();
         return pool;
+    }
+
+    /// <summary>
+    /// 由规范化路径派生的后端 Id：同一条路径永远同一个 Id，不同路径必然不同。
+    /// 索引里的文件记录只带 Id，所以 Id 必须由路径决定——若按添加顺序编号，
+    /// 移除一个后端后新路径会复用旧编号，把旧路径的索引记录继承过来。
+    /// </summary>
+    public static string BackendIdFor(string? path)
+    {
+        var normalized = PathValidator.Normalize(path).ToUpperInvariant();
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return "b" + Convert.ToHexString(hash.AsSpan(0, 8)).ToLowerInvariant();
     }
 
     public void Normalize()
@@ -165,11 +178,15 @@ public sealed class PoolOptions
         MetadataRoot = Path.GetFullPath(MetadataRoot);
 
         Backends ??= new List<BackendOptions>();
-        for (var i = 0; i < Backends.Count; i++)
+
+        // 重复路径会得到相同的 Id，后一个会覆盖前一个后端，所以只保留第一次出现的。
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Backends.RemoveAll(backend => !seenPaths.Add(PathValidator.Normalize(backend.Path)));
+
+        foreach (var backend in Backends)
         {
-            var backend = Backends[i];
             backend.Path = PathValidator.Normalize(backend.Path);
-            if (string.IsNullOrWhiteSpace(backend.Id)) backend.Id = "b" + (i + 1);
+            backend.Id = BackendIdFor(backend.Path);
             if (string.IsNullOrWhiteSpace(backend.Alias)) backend.Alias = backend.Path;
         }
 
