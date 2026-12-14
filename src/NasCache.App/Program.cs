@@ -8,17 +8,17 @@ namespace NasCache.App;
 internal static class Program
 {
     private const string ProductName = "NasCache";
-    private const string ProductVersion = "v0.3.2";
+    private const string ProductVersion = "v0.3.2.1";
     private const string DefaultConfigName = "nascache.json";
 
     private static readonly HashSet<string> Commands = new(StringComparer.OrdinalIgnoreCase)
     {
-        "mount", "status", "warm", "purge", "bench", "init", "rebuild", "help", "version",
+        "mount", "status", "warm", "purge", "bench", "init", "rebuild", "prune", "help", "version",
     };
 
     private static readonly HashSet<string> FlagOptions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "readonly", "no-ram", "no-prefetch", "no-validate", "quiet", "help",
+        "readonly", "no-ram", "no-prefetch", "no-validate", "quiet", "help", "apply", "dry-run",
     };
 
     public static int Main(string[] args)
@@ -45,6 +45,7 @@ internal static class Program
                 "warm" => Warm(cli),
                 "bench" => Bench(cli),
                 "rebuild" => Rebuild(cli),
+                "prune" => Prune(cli),
                 _ => Mount(cli),
             };
         }
@@ -308,6 +309,48 @@ internal static class Program
         return 0;
     }
 
+    /// <summary>
+    /// 清理缓存根下已不属于当前后端的子目录。
+    /// 后端 Id 由路径派生，改过路径或删过后端后旧目录就永远无主，占着 SSD 不会再被读写。
+    /// 默认只列出，加 --apply 才删。
+    /// </summary>
+    private static int Prune(CliArgs cli)
+    {
+        var pool = ResolvePool(cli, out _);
+        using var log = CreateLog(pool.Cache, echoToConsole: true);
+        using var router = new PoolRouter(pool, log);
+        router.Initialize();
+
+        var dryRun = !cli.Has("apply");
+        Console.WriteLine($"缓存根目录：{pool.CacheRoot}");
+        Console.WriteLine($"当前后端：{string.Join("、", router.Backends.Select(b => b.Id))}");
+
+        var result = router.PruneOrphanCacheDirectories(dryRun);
+        if (result.AbortReason != null)
+        {
+            Console.Error.WriteLine(result.AbortReason);
+            return 2;
+        }
+
+        if (result.Targets.Count == 0)
+        {
+            Console.WriteLine("没有无主缓存目录。");
+            return 0;
+        }
+
+        if (result.DryRun)
+        {
+            Console.WriteLine($"可清理 {result.Targets.Count} 个目录，共 {CacheStatsSnapshot.FormatSize(result.TargetBytes)}；" +
+                              "确认无误后加 --apply 执行删除。");
+            return 0;
+        }
+
+        Console.WriteLine($"已删除 {result.RemovedCount} 个目录，释放 {CacheStatsSnapshot.FormatSize(result.FreedBytes)}" +
+                          (result.SkippedCount > 0 ? $"，跳过 {result.SkippedCount} 个" : string.Empty) +
+                          (result.FailedCount > 0 ? $"，失败 {result.FailedCount} 个（可能正被占用）" : string.Empty));
+        return result.FailedCount > 0 ? 1 : 0;
+    }
+
     /// <summary>对单个文件做顺序与随机读基准，用于验收「首次读后端 / 再次读本地缓存」的效果。</summary>
     private static int Bench(CliArgs cli)
     {
@@ -428,6 +471,7 @@ internal static class Program
   nascache warm <虚拟路径> [选项]   预热：把指定目录整树读入缓存
   nascache bench <虚拟文件> [选项]  对单个文件测试顺序/随机读取性能
   nascache purge   [选项]           清空所有后端的 SSD 缓存
+  nascache prune   [--apply]        清理缓存根下已不属于当前后端的子目录（默认只列出）
   nascache rebuild [选项]           从后端实际内容重建索引
   nascache init    [选项]           生成默认池配置
 
@@ -443,8 +487,8 @@ internal static class Program
   --reserve-gb=<数字>      每后端预留空间，默认 max(10GB, 1%)
   --metadata=<路径>        索引/元数据目录（默认 %ProgramData%\NasCache\pool）
   --cache=<路径>           SSD 缓存根目录（必须在本地磁盘）
-  --ssd-gb=<数字>          SSD 缓存容量上限（所有后端合计），0 表示不限制
-  --ram-mb=<数字>          RAM 缓存容量，0 表示关闭
+  --ssd-gb=<数字>          SSD 缓存容量上限（每个后端各自的上限，N 个后端合计 N 倍），0 表示不限制
+  --ram-mb=<数字>          RAM 缓存容量（同样按后端各自计算），0 表示关闭
   --ram-max-mb=<数字>      允许进入 RAM 的单文件上限
   --max-file-mb=<数字>     允许缓存的单文件上限，0 表示不限制
   --block-kb=<数字>        填充块大小（默认 1024）
@@ -464,6 +508,7 @@ internal static class Program
   nascache mount --backend=E:\Games --backend=D:\Assets --placement=sequential
   nascache mount --backend=\\NAS\Movies --readonly --backend=E:\Downloads
   nascache warm \SteamLibrary\steamapps\common\SomeGame
+  nascache prune --pool-config=D:\cache\nascache.pool.json --apply
 """);
         return 0;
     }
@@ -776,11 +821,21 @@ internal static class Program
         }
 
         var hitRate = readOps == 0 ? 0 : (double)cacheOps / readOps;
+
+        // 缓存按后端隔离，上限是「每个后端」各自的；这里显示合计并注明每后端配额，
+        // 否则 3 个后端会出现「已用 15GB / 上限 5GB」这种看起来算错了的读数。
+        var backendCount = Math.Max(1, router.Backends.Count);
+        var ssdLimit = router.Options.TotalSsdLimit(backendCount);
+        var limitText = ssdLimit == long.MaxValue || ssdLimit <= 0
+            ? "不限"
+            : CacheStatsSnapshot.FormatSize(ssdLimit) +
+              (backendCount > 1 ? $"（每后端 {CacheStatsSnapshot.FormatSize(router.Options.SsdLimitPerBackend)}）" : string.Empty);
+
         return $"命中率 {hitRate:P1} | 读 {CacheStatsSnapshot.FormatSize(readBytes)} | " +
                $"后端流量 {CacheStatsSnapshot.FormatSize(backendBytes)} | " +
                $"SSD 缓存 {CacheStatsSnapshot.FormatSize(cachedBytes)}/{cachedFiles} 个文件 | " +
                $"块缓存 {CacheStatsSnapshot.FormatSize(chunkBytes)}/{chunkCount} 块 | " +
-               $"RAM {CacheStatsSnapshot.FormatSize(ramBytes)} | 淘汰 {evictions}";
+               $"RAM {CacheStatsSnapshot.FormatSize(ramBytes)} | 淘汰 {evictions} | 上限 {limitText}";
     }
 
     private static void SavePoolStats(PoolRouter router, string cacheRoot)

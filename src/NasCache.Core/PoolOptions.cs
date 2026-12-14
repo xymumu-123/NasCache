@@ -110,6 +110,26 @@ public sealed class PoolOptions
     [JsonIgnore]
     public string CacheRoot => Cache.CacheDirectory;
 
+    /// <summary>
+    /// 单个后端的 SSD 上限。缓存按后端隔离（各自一个缓存子目录），
+    /// 所以配置里的容量是「每个后端各自的上限」，不是所有后端加起来的总量。
+    /// </summary>
+    [JsonIgnore]
+    public long SsdLimitPerBackend => Cache.SsdCacheSizeBytes;
+
+    /// <summary>N 个后端合起来的 SSD 上限；配置为「不限」时原样返回 long.MaxValue。</summary>
+    public long TotalSsdLimit(int backendCount) => ScaleLimit(Cache.SsdCacheSizeBytes, backendCount);
+
+    /// <summary>N 个后端合起来的 RAM 上限（未启用 RAM 层时为 0）。</summary>
+    public long TotalRamLimitBytes(int backendCount) =>
+        !Cache.RamCacheEnabled ? 0 : ScaleLimit((long)Cache.RamCacheSizeMb * 1024 * 1024, backendCount);
+
+    private static long ScaleLimit(long perBackend, int count)
+    {
+        if (perBackend == long.MaxValue || perBackend <= 0 || count <= 1) return perBackend;
+        return perBackend > long.MaxValue / count ? long.MaxValue : perBackend * count;
+    }
+
     public string BackendCacheDirectory(string backendId) =>
         Path.Combine(CacheRoot, backendId);
 

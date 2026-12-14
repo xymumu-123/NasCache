@@ -111,6 +111,9 @@ public sealed class PoolRouter : IDisposable
         }
 
         _index.Load();
+        var load = _index.LastLoadStats;
+        _log.Info($"索引回放：{load.Records} 条记录，{load.ReplayMs} ms" +
+                  (load.Compacted ? $"（另有压缩 {load.CompactMs} ms）" : "（已是压缩快照，跳过压缩）"));
 
         // 索引必须与当前后端配置对账。后端集合变了、或者同一个 Id 换了根路径，
         // 索引里的旧记录就不再成立——否则会把上一个路径的文件显示到新路径下面。
@@ -128,6 +131,12 @@ public sealed class PoolRouter : IDisposable
 
         // 挂载不再扫描后端：索引缺失的部分由后台补齐，前台按需枚举单个目录。
         // 这样挂载耗时与文件数、目录数都无关，SMB 上也不会卡住界面。
+
+        // 只提示、不自动删：后端 Id 由路径派生，改过路径或删过后端的旧缓存目录永远无主。
+        // 自动删对多套配置共用一个缓存根的场景有风险，交给显式的 prune。
+        var orphans = CacheRootPruner.CountOrphans(_options.CacheRoot, _order);
+        if (orphans > 0)
+            _log.Info($"缓存目录里有 {orphans} 个已不属于当前后端的子目录，可用 `nascache prune` 查看并清理。");
 
         ProbeAll();
 
@@ -153,6 +162,13 @@ public sealed class PoolRouter : IDisposable
         _log.Info($"索引补齐完成：{_index.DirectoryCount} 个目录（{batches} 批），共 {_index.FileCount} 个文件");
         return batches;
     }
+
+    /// <summary>
+    /// 清理缓存根下属于已移除后端（或旧路径）的缓存子目录。
+    /// 只删「后端 Id 形状且不在当前后端列表里」的目录，默认 dry-run。
+    /// </summary>
+    public PruneResult PruneOrphanCacheDirectories(bool dryRun = true) =>
+        CacheRootPruner.Prune(_options.CacheRoot, _order, dryRun, _log.Info);
 
     /// <summary>索引里还有多少「后端 × 目录」没有枚举过。</summary>
     public int CountMissing()
@@ -293,6 +309,7 @@ public sealed class PoolRouter : IDisposable
                     runtime.Online = true;
                     runtime.OfflineSinceUtcTicks = 0;
                     _log.Info($"后端已恢复：{runtime.Options.DisplayName}");
+                    lock (_sync) _offlineEmptyWarned.Clear();
                     FlushPendingCleanup(runtime);
                     Raise(runtime);
                 }
@@ -397,7 +414,23 @@ public sealed class PoolRouter : IDisposable
             result.Add(new PoolEntry(name, false, record.Length, record.LastWriteUtcTicks));
         }
 
+        // 离线后端上「从未枚举过」的目录只能列出索引里已知的部分。空列表会被
+        // 误当成「目录是空的」，所以明确说明一次（同一目录不重复刷日志）。
+        if (result.Count == 0 && ShouldWarnOfflineEmpty(rel))
+        {
+            _log.Warn($"{(rel.Length == 0 ? "\\" : rel)} 在有后端离线时列不出内容：" +
+                      "从未访问过的目录要等后端恢复后才会建立索引。");
+        }
+
         return result;
+    }
+
+    private readonly HashSet<string> _offlineEmptyWarned = new(StringComparer.OrdinalIgnoreCase);
+
+    private bool ShouldWarnOfflineEmpty(string relativeDir)
+    {
+        if (!_order.Any(id => !_backends[id].Online)) return false;
+        lock (_sync) return _offlineEmptyWarned.Add(relativeDir);
     }
 
     public void CreateDirectory(string? dokanPath)

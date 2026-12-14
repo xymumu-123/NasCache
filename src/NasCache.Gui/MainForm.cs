@@ -49,6 +49,7 @@ public sealed class MainForm : Form
     // ---- 程序与日志 ----
     private readonly CheckBox _chkMinimizeTray = new();
     private readonly CheckBox _chkAutoStart = new();
+    private readonly CheckBox _chkSuppressHints = new();
     private readonly ComboBox _cboLogLevel = new();
     private readonly TextBox _txtLogFile = new();
     private readonly NumericUpDown _numStatsInterval = new();
@@ -63,6 +64,7 @@ public sealed class MainForm : Form
     private readonly Label _lblRam = new();
     private readonly Label _lblFiles = new();
     private readonly Label _lblOpenHit = new();
+    private readonly Label _lblOfflineBanner = new();
     private readonly ProgressBar _barSsd = new();
     private readonly Panel _chart = new();
     private readonly List<double> _hitHistory = new();
@@ -185,6 +187,18 @@ public sealed class MainForm : Form
         _lblStatus.AutoSize = true;
         _lblStatus.Margin = new Padding(0, 2, 0, 2);
 
+        // 离线是「有数据但读不到」的状态，不能只写在状态行末尾。
+        // 用一条独立横幅，任一行后端掉线就出现，恢复后自动收起（不占高度）。
+        _lblOfflineBanner.AutoSize = true;
+        _lblOfflineBanner.Dock = DockStyle.Fill;
+        _lblOfflineBanner.TextAlign = ContentAlignment.MiddleLeft;
+        _lblOfflineBanner.BackColor = Color.FromArgb(255, 244, 229);
+        _lblOfflineBanner.ForeColor = Color.FromArgb(138, 75, 0);
+        _lblOfflineBanner.Font = new Font(Font, FontStyle.Bold);
+        _lblOfflineBanner.Padding = new Padding(8, 5, 8, 5);
+        _lblOfflineBanner.Margin = new Padding(0, 2, 0, 6);
+        _lblOfflineBanner.Visible = false;
+
         var metrics = new FlowLayoutPanel
         {
             AutoSize = true,
@@ -222,19 +236,21 @@ public sealed class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 4,
+            RowCount = 5,
             Margin = Padding.Empty,
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26F));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 88F));
 
-        layout.Controls.Add(_lblStatus, 0, 0);
-        layout.Controls.Add(metrics, 0, 1);
-        layout.Controls.Add(_barSsd, 0, 2);
-        layout.Controls.Add(_chart, 0, 3);
+        layout.Controls.Add(_lblOfflineBanner, 0, 0);
+        layout.Controls.Add(_lblStatus, 0, 1);
+        layout.Controls.Add(metrics, 0, 2);
+        layout.Controls.Add(_barSsd, 0, 3);
+        layout.Controls.Add(_chart, 0, 4);
 
         group.Controls.Add(layout);
         return group;
@@ -515,9 +531,9 @@ public sealed class MainForm : Form
         _numRamMb.Increment = 256;
         _numRamMb.Value = 1024;
         AddRow(grid, "容量上限：",
-            FlowRow(NewLabel("SSD"), _numSsdGb, NewLabel("GB"),
-                Spacer(20), NewLabel("内存"), _numRamMb, NewLabel("MB")),
-            "只是缓存占用上限，超过后按最近最少使用淘汰，不会影响后端原始数据。");
+            FlowRow(NewLabel("SSD"), _numSsdGb, NewLabel("GB"), NewLabel("（每后端）"),
+                Spacer(20), NewLabel("内存"), _numRamMb, NewLabel("MB"), NewLabel("（每后端）")),
+            "每个后端各自一个缓存目录，这里填的是单个后端的上限；N 个后端最多占用 N 倍。超过上限按最近最少使用淘汰，不影响后端原始数据。");
 
         _lblRatioHint.AutoSize = true;
         _lblRatioHint.ForeColor = Color.Gray;
@@ -793,7 +809,10 @@ public sealed class MainForm : Form
         _chkMinimizeTray.AutoSize = true;
         _chkAutoStart.Text = "开机自启（登录后自动挂载）";
         _chkAutoStart.AutoSize = true;
-        AddRow(grid, "程序选项：", FlowRow(_chkMinimizeTray, _chkAutoStart));
+        _chkSuppressHints.Text = "提示类弹窗不重复提醒";
+        _chkSuppressHints.AutoSize = true;
+        AddRow(grid, "程序选项：", FlowRow(_chkMinimizeTray, _chkAutoStart, _chkSuppressHints),
+            "只对「可以做、但提醒一下」的提示生效（如预热时选到虚拟盘外）；会拒绝的校验仍然每次弹窗。");
 
         _cboLogLevel.DropDownStyle = ComboBoxStyle.DropDownList;
         _cboLogLevel.Items.AddRange(new object[] { "Debug", "Info", "Warn", "Error" });
@@ -826,14 +845,24 @@ public sealed class MainForm : Form
         btnOpenCache.Click += (_, _) => OpenPath(_txtCacheDir.Text.Trim());
         var btnReset = new Button { Text = "恢复默认值", Size = new Size(110, 30) };
         btnReset.Click += (_, _) => ResetToDefaults();
+        var btnPrune = new Button { Text = "清理无用缓存目录", Size = new Size(150, 30) };
+        btnPrune.Click += (_, _) => PruneOrphanCacheDirectories();
         AddRow(grid, "配置管理：", FlowRow(btnImport, btnExport),
             "导入只读取缓存参数，不会改动后端列表和放置策略。");
-        AddRow(grid, "工具：", FlowRow(btnOpenLog, btnOpenCache, btnReset));
+        AddRow(grid, "工具：", FlowRow(btnOpenLog, btnOpenCache, btnPrune, btnReset),
+            "「清理无用缓存目录」只删缓存根下已不属于任何后端的子目录（改过路径或删过后端后留下的），不动后端文件。");
 
         _chkMinimizeTray.CheckedChanged += (_, _) =>
         {
             if (_loading) return;
             _prefs.MinimizeToTray = _chkMinimizeTray.Checked;
+            _prefs.Save();
+        };
+
+        _chkSuppressHints.CheckedChanged += (_, _) =>
+        {
+            if (_loading) return;
+            _prefs.SuppressHints = _chkSuppressHints.Checked;
             _prefs.Save();
         };
 
@@ -1328,6 +1357,7 @@ public sealed class MainForm : Form
         }
 
         _chkMinimizeTray.Checked = _prefs.MinimizeToTray;
+        _chkSuppressHints.Checked = _prefs.SuppressHints;
         _chkAutoStart.Checked = IsAutoStartEnabled();
         _prefs.AutoStart = _chkAutoStart.Checked;
     }
@@ -1959,6 +1989,7 @@ public sealed class MainForm : Form
             _lblRam.Text = "RAM 已用：-";
             _lblFiles.Text = "缓存文件：-";
             _lblOpenHit.Text = "打开命中率：-";
+            _lblOfflineBanner.Visible = false;
             _barSsd.Value = 0;
             _chart.Invalidate();
             UpdateTrayText(null);
@@ -1966,37 +1997,69 @@ public sealed class MainForm : Form
         }
 
         var options = _activePool.Cache;
-        var offline = _router.Backends.Count(b => !b.Online);
+        var backends = _router.Backends;
+        SetOfflineBanner(backends);
 
-        _lblStatus.Text = $"状态：已挂载 {_activePool.MountPoint}\\ → {_router.Backends.Count} 个后端" +
-                          (offline > 0 ? $"（{offline} 个离线，请检查存储设备）" : string.Empty) +
+        _lblStatus.Text = $"状态：已挂载 {_activePool.MountPoint}\\ → {backends.Count} 个后端" +
                           (_fillStatus != null ? "｜" + _fillStatus : string.Empty) +
                           (_hasPendingChanges ? "｜设置已修改，需重新挂载生效" : string.Empty);
         _lblHit.Text = $"命中率：{stats.HitRate:P1}";
         _lblRead.Text = $"读取量：{CacheStatsSnapshot.FormatSize(stats.ReadBytes)}";
         _lblNet.Text = $"后端流量：{CacheStatsSnapshot.FormatSize(stats.BackendBytes)}";
         _lblEvict.Text = $"淘汰：{stats.Evictions} 个 / {CacheStatsSnapshot.FormatSize(stats.EvictedBytes)}";
+
+        // 缓存按后端隔离，上限是「每个后端」各自的。统计却是各后端累加的，
+        // 所以这里必须用「每后端 × 后端数」当分母，否则 3 个后端会显示成 15GB / 5GB。
+        var backendCount = Math.Max(1, backends.Count);
         var totalSsdBytes = stats.CachedBytes + stats.ChunkBytes;
-        _lblSsd.Text = "SSD 已用：" + (options.SsdCacheSizeBytes == long.MaxValue
+        var ssdLimit = _activePool.TotalSsdLimit(backendCount);
+        var perBackendNote = backendCount > 1 ? $"（每后端 {CacheStatsSnapshot.FormatSize(options.SsdCacheSizeBytes)}）" : string.Empty;
+        _lblSsd.Text = "SSD 已用：" + (ssdLimit == long.MaxValue || ssdLimit <= 0
             ? $"{CacheStatsSnapshot.FormatSize(totalSsdBytes)} / 不限"
-            : $"{CacheStatsSnapshot.FormatSize(totalSsdBytes)} / {CacheStatsSnapshot.FormatSize(options.SsdCacheSizeBytes)}");
+            : $"{CacheStatsSnapshot.FormatSize(totalSsdBytes)} / {CacheStatsSnapshot.FormatSize(ssdLimit)}{perBackendNote}");
+
+        var ramLimit = _activePool.TotalRamLimitBytes(backendCount);
+        var ramPerBackendNote = backendCount > 1 ? $"（每后端 {options.RamCacheSizeMb} MB）" : string.Empty;
         _lblRam.Text = "RAM 已用：" + (options.RamCacheEnabled
-            ? $"{CacheStatsSnapshot.FormatSize(stats.RamBytes)} / {options.RamCacheSizeMb} MB"
+            ? $"{CacheStatsSnapshot.FormatSize(stats.RamBytes)} / {CacheStatsSnapshot.FormatSize(ramLimit)}{ramPerBackendNote}"
             : "未启用");
         _lblFiles.Text = $"缓存文件：{stats.CachedFiles.ToString(CultureInfo.InvariantCulture)}" +
                          $"（大文件块：{stats.ChunkCount.ToString(CultureInfo.InvariantCulture)}）";
         _lblOpenHit.Text = $"打开命中率：{stats.OpenHitRate:P1}";
 
-        if (options.SsdCacheSizeBytes == long.MaxValue || options.SsdCacheSizeBytes <= 0)
+        if (ssdLimit == long.MaxValue || ssdLimit <= 0)
         {
             _barSsd.Value = 0;
         }
         else
         {
-            _barSsd.Value = (int)Math.Clamp(totalSsdBytes * 100 / options.SsdCacheSizeBytes, 0, 100);
+            _barSsd.Value = (int)Math.Clamp(totalSsdBytes * 100 / ssdLimit, 0, 100);
         }
 
         UpdateTrayText(stats);
+    }
+
+    /// <summary>任一行后端离线时显示横幅；配置里记着名字，用户能直接去检查那一台。</summary>
+    private void SetOfflineBanner(IReadOnlyList<BackendRuntime>? backends)
+    {
+        if (backends == null || backends.Count == 0)
+        {
+            _lblOfflineBanner.Visible = false;
+            return;
+        }
+
+        var offline = backends.Where(b => !b.Online).ToList();
+        if (offline.Count == 0)
+        {
+            _lblOfflineBanner.Visible = false;
+            return;
+        }
+
+        var names = string.Join("、", offline.Select(b => b.Options.DisplayName));
+        _lblOfflineBanner.Text =
+            $"⚠ 后端离线（{offline.Count}/{backends.Count}）：{names} —— 这些后端上的文件暂时读不到，" +
+            "正在运行的程序可能报错；恢复后会自动继续使用。";
+        _lblOfflineBanner.Visible = true;
     }
 
     private void OnTick()
@@ -2091,6 +2154,21 @@ public sealed class MainForm : Form
     }
 
     // ================= 工具 =================
+
+    /// <summary>
+    /// 信息性提示：勾了「不重复提醒」就只写日志。
+    /// 只用于「可以做、但提醒一下」的提示；会拒绝本次操作的校验不能走这里。
+    /// </summary>
+    private void ShowHint(string title, string message)
+    {
+        if (_prefs.SuppressHints)
+        {
+            AppendLog($"{title}：{message.Replace("\r\n", " ")}");
+            return;
+        }
+
+        MessageBox.Show(this, message, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
 
     private void AppendLog(string message)
     {
@@ -2294,8 +2372,58 @@ public sealed class MainForm : Form
         Activate();
     }
 
-    private void WarmDirectory()
+    /// <summary>
+    /// 清理缓存根下已不属于当前后端的子目录。
+    /// 后端 Id 由路径派生，改过路径或删过后端后旧目录就永远无主，占着 SSD 不会再被读写。
+    /// 只删「后端 Id 形状且不在当前列表里」的目录，删前把清单给用户看一眼。
+    /// </summary>
+    private void PruneOrphanCacheDirectories()
     {
+        if (_router == null)
+        {
+            ShowHint("提示", "请先挂载虚拟盘再清理：需要当前后端列表才能判断哪些缓存目录已经无主。");
+            return;
+        }
+
+        var router = _router;
+        var known = router.Backends.Select(b => b.Id).ToList();
+        IReadOnlyList<PruneCandidate> found;
+        try
+        {
+            Cursor = Cursors.WaitCursor;
+            found = Task.Run(() => CacheRootPruner.Find(router.Options.CacheRoot, known)).GetAwaiter().GetResult();
+        }
+        finally
+        {
+            Cursor = Cursors.Default;
+        }
+
+        if (found.Count == 0)
+        {
+            ShowHint("提示", "没有发现无主缓存目录。");
+            return;
+        }
+
+        var total = found.Sum(f => f.Bytes);
+        var lines = string.Join(Environment.NewLine,
+            found.Take(10).Select(f => $"  {f.Name}  {CacheStatsSnapshot.FormatSize(f.Bytes)}  {f.Files} 个文件"));
+        if (found.Count > 10) lines += Environment.NewLine + $"  ……共 {found.Count} 个";
+
+        var answer = MessageBox.Show(this,
+            $"以下目录已不属于当前任何后端，删除后只会丢掉缓存（后端文件不受影响）：" +
+            $"{Environment.NewLine}{Environment.NewLine}{lines}{Environment.NewLine}{Environment.NewLine}" +
+            $"共 {CacheStatsSnapshot.FormatSize(total)}。确定删除？",
+            "清理无用缓存目录", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes) return;
+
+        var result = router.PruneOrphanCacheDirectories(dryRun: false);
+        AppendLog($"清理无主缓存目录：删除 {result.RemovedCount} 个，释放 {CacheStatsSnapshot.FormatSize(result.FreedBytes)}" +
+                  (result.SkippedCount > 0 ? $"，跳过 {result.SkippedCount} 个" : string.Empty) +
+                  (result.FailedCount > 0 ? $"，失败 {result.FailedCount} 个（可能正被占用）" : string.Empty) +
+                  (result.AbortReason != null ? $"，已放弃：{result.AbortReason}" : string.Empty));
+    }
+
+    private void WarmDirectory()    {
         if (_router == null || _activePool == null)
         {
             MessageBox.Show(this, "请先挂载虚拟盘，然后再预热目录。", "提示",
@@ -2323,8 +2451,7 @@ public sealed class MainForm : Form
         var selected = dialog.SelectedPath;
         if (!selected.StartsWith(root, StringComparison.OrdinalIgnoreCase))
         {
-            MessageBox.Show(this, $"请在 {_activePool.MountPoint}\\ 虚拟盘内选择目录。", "提示",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            ShowHint("提示", $"请在 {_activePool.MountPoint}\\ 虚拟盘内选择目录（虚拟机外的路径没有缓存可预热）。");
             return;
         }
 
@@ -2472,6 +2599,9 @@ public sealed class MainForm : Form
         public bool MinimizeToTray { get; set; } = true;
         public bool AutoStart { get; set; }
         public string? LastWarmPath { get; set; }
+
+        /// <summary>「提示类弹窗不再重复提醒」的总开关：只影响信息性提示，可被拒绝的校验永不休眠。</summary>
+        public bool SuppressHints { get; set; }
 
         private static string FilePath => Path.Combine(DataDirectory, "ui-prefs.json");
 

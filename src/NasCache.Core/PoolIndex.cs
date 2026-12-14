@@ -9,6 +9,12 @@ public sealed record FileRecord(string RelativePath, string BackendId, long Leng
 /// <summary>索引补齐进度。补齐只在后台进行，前台按需枚举单个目录。</summary>
 public readonly record struct FillProgress(int DirectoriesDone, int FilesKnown, string CurrentDirectory, bool Completed);
 
+/// <summary>一次索引回放的规模与耗时：回放（读 + 反序列化）与压缩（重写快照）分开计。</summary>
+public readonly record struct IndexLoadStats(int Records, long ReplayMs, long CompactMs, bool Compacted)
+{
+    public long ElapsedMs => ReplayMs + CompactMs;
+}
+
 /// <summary>
 /// 池的权威索引：相对路径 → 后端。
 /// 目录语义也在这里维护，后端只承载文件实体，因此后端离线不影响目录可见性。
@@ -665,77 +671,130 @@ public sealed class PoolIndex : IDisposable
     {
         if (_indexFile == null) return;
         FlushAppend();
-        try { File.WriteAllText(_indexFile, string.Empty); }
-        catch (IOException) { /* 写不了就保留旧内容，Compact 会覆盖 */ }
+        try
+        {
+            File.WriteAllText(_indexFile, string.Empty);
+            // 清空后快照标记必须失效，否则长度恰好为 0 时会被当成「已压缩」。
+            if (File.Exists(SnapshotStampPath)) File.Delete(SnapshotStampPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            /* 写不了就保留旧内容，Compact 会覆盖 */
+        }
     }
+
+    /// <summary>最近一次 <see cref="Load"/> 的规模与耗时，用于判断首次挂载的等待来自哪里。</summary>
+    public IndexLoadStats LastLoadStats { get; private set; }
 
     public void Load()
     {
         if (_indexFile == null || !File.Exists(_indexFile)) return;
 
-        foreach (var line in File.ReadLines(_indexFile))
-        {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            IndexOp? op;
-            try { op = JsonSerializer.Deserialize<IndexOp>(line); }
-            catch (JsonException) { continue; }
-            if (op?.P == null) continue;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var records = 0;
 
-            var rel = Normalize(op.P);
-            lock (_sync)
+        // 整段只持一次锁：早先逐条 lock、每条都重新拆一遍父目录链，
+        // 二十万条时挂载会明显变慢（拆链是每条 4~6 次分配 + 哈希）。
+        // Load 只发生在启动期，这里没有并发消费者需要抢锁。
+        lock (_sync)
+        {
+            using var stream = new FileStream(_indexFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            while (reader.ReadLine() is { } line)
             {
-                switch (op.Op)
-                {
-                    case "backend":
-                        // 根路径按原值保存：Normalize() 会把 UNC 前导反斜杠去掉，不能复用到路径上。
-                        if (op.B != null) _backendRoots[op.B] = NormalizeRoot(op.P);
-                        break;
-                    case "put":
-                        EnsureDirectoryLocked(ParentOf(rel));
-                        if (_files.TryGetValue(rel, out var existing) && op.B == null)
-                            _files[rel] = existing with { Length = op.Len, LastWriteUtcTicks = op.T };
-                        else
-                            _files[rel] = new FileRecord(rel, op.B ?? "", op.Len, op.T);
-                        EnsureChildLocked(ParentOf(rel), NameOf(rel));
-                        break;
-                    case "del":
-                        _files.Remove(rel);
-                        if (_children.TryGetValue(ParentOf(rel), out var siblings)) siblings.Remove(NameOf(rel));
-                        break;
-                    case "ren":
-                        if (op.To == null) break;
-                        var target = Normalize(op.To);
-                        if (_files.Remove(rel, out var moved))
-                        {
-                            EnsureDirectoryLocked(ParentOf(target));
-                            _files[target] = moved with { RelativePath = target };
-                            EnsureChildLocked(ParentOf(target), NameOf(target));
-                        }
-                        if (_children.TryGetValue(ParentOf(rel), out var oldSiblings)) oldSiblings.Remove(NameOf(rel));
-                        break;
-                    case "mkdir":
-                        EnsureDirectoryLocked(rel, op.T > 0 ? op.T : null);
-                        _dirTimes[rel] = op.T > 0 ? op.T : DateTime.UtcNow.Ticks;
-                        break;
-                    case "enum":
-                        if (op.B == null) break;
-                        if (!_enumerated.TryGetValue(op.B, out var enumSet))
-                        {
-                            enumSet = new HashSet<string>(Cmp);
-                            _enumerated[op.B] = enumSet;
-                        }
-                        enumSet.Add(rel);
-                        break;
-                    case "rmdir":
-                        _dirs.Remove(rel);
-                        _dirTimes.Remove(rel);
-                        if (_children.TryGetValue(ParentOf(rel), out var removedSiblings)) removedSiblings.Remove(NameOf(rel));
-                        break;
-                }
+                if (line.Length == 0) continue;
+                IndexOp? op;
+                try { op = JsonSerializer.Deserialize<IndexOp>(line); }
+                catch (JsonException) { continue; }
+                if (op?.P == null) continue;
+
+                ApplyLocked(op);
+                records++;
             }
         }
 
-        Compact();
+        var replayMs = watch.ElapsedMilliseconds;
+        var compactMs = 0L;
+
+        // 文件已经是上一次压缩出来的快照（期间没有任何追加写入）时，重写一遍
+        // 只是把同样的 20 万行再序列化一次。压缩是纯本地的，但要几秒，能省就省。
+        var compacted = false;
+        if (!IsCleanSnapshot())
+        {
+            var compactWatch = System.Diagnostics.Stopwatch.StartNew();
+            Compact();
+            compactMs = compactWatch.ElapsedMilliseconds;
+            compacted = true;
+        }
+
+        LastLoadStats = new IndexLoadStats(records, replayMs, compactMs, compacted);
+    }
+
+    private void ApplyLocked(IndexOp op)
+    {
+        var rel = Normalize(op.P!);
+        switch (op.Op)
+        {
+            case "backend":
+                // 根路径按原值保存：Normalize() 会把 UNC 前导反斜杠去掉，不能复用到路径上。
+                if (op.B != null) _backendRoots[op.B] = NormalizeRoot(op.P!);
+                break;
+            case "put":
+                var parent = ParentOf(rel);
+                EnsureParentLocked(parent);
+                if (_files.TryGetValue(rel, out var existing) && op.B == null)
+                    _files[rel] = existing with { Length = op.Len, LastWriteUtcTicks = op.T };
+                else
+                    _files[rel] = new FileRecord(rel, op.B ?? "", op.Len, op.T);
+                EnsureChildLocked(parent, NameOf(rel));
+                break;
+            case "del":
+                _files.Remove(rel);
+                if (_children.TryGetValue(ParentOf(rel), out var siblings)) siblings.Remove(NameOf(rel));
+                break;
+            case "ren":
+                if (op.To == null) break;
+                var target = Normalize(op.To);
+                if (_files.Remove(rel, out var moved))
+                {
+                    EnsureParentLocked(ParentOf(target));
+                    _files[target] = moved with { RelativePath = target };
+                    EnsureChildLocked(ParentOf(target), NameOf(target));
+                }
+                if (_children.TryGetValue(ParentOf(rel), out var oldSiblings)) oldSiblings.Remove(NameOf(rel));
+                break;
+            case "mkdir":
+                EnsureDirectoryLocked(rel, op.T > 0 ? op.T : null);
+                _dirTimes[rel] = op.T > 0 ? op.T : DateTime.UtcNow.Ticks;
+                break;
+            case "enum":
+                if (op.B == null) break;
+                if (!_enumerated.TryGetValue(op.B, out var enumSet))
+                {
+                    enumSet = new HashSet<string>(Cmp);
+                    _enumerated[op.B] = enumSet;
+                }
+                enumSet.Add(rel);
+                break;
+            case "rmdir":
+                _dirs.Remove(rel);
+                _dirTimes.Remove(rel);
+                if (_children.TryGetValue(ParentOf(rel), out var removedSiblings)) removedSiblings.Remove(NameOf(rel));
+                break;
+        }
+    }
+
+    /// <summary>
+    /// 回放时确认父目录已登记：只做一次哈希查询，命中就跳过拆链（快照按路径排序，命中率很高）。
+    /// 目录被 rmdir 之后又出现 put 的情况会重建，语义与逐条 EnsureDirectoryLocked 一致。
+    /// </summary>
+    private void EnsureParentLocked(string parent)
+    {
+        // _dirs 的不变式：一个目录在表里，它的整条祖先链也在表里
+        // （只由 EnsureDirectoryLocked 逐段登记）。所以一次哈希查询就够。
+        if (parent.Length == 0) return;
+        if (_dirs.Contains(parent)) return;
+        EnsureDirectoryLocked(parent);
     }
 
     /// <summary>把追加日志压成一份等价快照。</summary>
@@ -781,6 +840,43 @@ public sealed class PoolIndex : IDisposable
         var tmp = _indexFile + ".tmp";
         File.WriteAllText(tmp, builder.ToString());
         File.Move(tmp, _indexFile, overwrite: true);
+        WriteSnapshotStamp();
+    }
+
+    /// <summary>快照标记文件名。内容是压缩后文件的字节数。</summary>
+    private string SnapshotStampPath => _indexFile + ".stamp";
+
+    /// <summary>
+    /// 记录「当前文件正好是一次压缩的产物」。追加写入会改变长度，
+    /// 因此长度不一致就说明日志里还有增量记录，必须再压一次。
+    /// </summary>
+    private void WriteSnapshotStamp()
+    {
+        if (_indexFile == null) return;
+        try
+        {
+            File.WriteAllText(SnapshotStampPath,
+                new FileInfo(_indexFile).Length.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 写不了标记只意味着下次启动会白压一遍，不影响正确性
+        }
+    }
+
+    private bool IsCleanSnapshot()
+    {
+        if (_indexFile == null) return false;
+        try
+        {
+            if (!File.Exists(SnapshotStampPath)) return false;
+            if (!long.TryParse(File.ReadAllText(SnapshotStampPath).Trim(), out var snapshotLength)) return false;
+            return snapshotLength == new FileInfo(_indexFile).Length;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     private void EnsureDirectoryLocked(string relativePath, long? timeUtcTicks = null)
