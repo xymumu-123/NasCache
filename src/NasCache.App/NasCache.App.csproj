@@ -9,13 +9,18 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>nascache</AssemblyName>
     <RootNamespace>NasCache.App</RootNamespace>
-    <Version>0.3.2.1</Version>
-    <AssemblyVersion>0.3.2.1</AssemblyVersion>
-    <FileVersion>0.3.2.1</FileVersion>
+    <Version>0.3.2.2</Version>
+    <AssemblyVersion>0.3.2.2</AssemblyVersion>
+    <FileVersion>0.3.2.2</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="DokanNet" Version="2.3.0.3" />
+  </ItemGroup>
+
+  <!-- 错误码映射（Map）与层内细节给测试用：网络错误码这类东西不测就只能靠真机才暴露 -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="NasCache.App.Tests" />
   </ItemGroup>
 
   <!-- Dokan 安装后其目录不在 PATH 中，构建时把运行库一起带上，exe 才能独立运行 -->

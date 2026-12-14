@@ -1123,7 +1123,7 @@ public sealed class MainForm : Form
     {
         if (runtime is { TotalBytes: > 0 })
             return $"{CacheStatsSnapshot.FormatSize(runtime.FreeBytes)} / {CacheStatsSnapshot.FormatSize(runtime.TotalBytes)}" +
-                   (runtime.Online ? string.Empty : "（离线）");
+                   (!runtime.Online ? "（离线）" : runtime.ProbeTimedOut ? "（响应超时）" : string.Empty);
 
         try
         {
@@ -2000,7 +2000,11 @@ public sealed class MainForm : Form
         var backends = _router.Backends;
         SetOfflineBanner(backends);
 
+        var offlineCount = backends.Count(b => !b.Online);
+        var timeoutCount = backends.Count(b => b.Online && b.ProbeTimedOut);
         _lblStatus.Text = $"状态：已挂载 {_activePool.MountPoint}\\ → {backends.Count} 个后端" +
+                          (offlineCount > 0 ? $"｜{offlineCount} 个离线" : string.Empty) +
+                          (timeoutCount > 0 ? $"｜{timeoutCount} 个响应超时" : string.Empty) +
                           (_fillStatus != null ? "｜" + _fillStatus : string.Empty) +
                           (_hasPendingChanges ? "｜设置已修改，需重新挂载生效" : string.Empty);
         _lblHit.Text = $"命中率：{stats.HitRate:P1}";
@@ -2049,16 +2053,33 @@ public sealed class MainForm : Form
         }
 
         var offline = backends.Where(b => !b.Online).ToList();
-        if (offline.Count == 0)
+
+        // 探测超时但还没判离线：这不是「确定没了」，而是「确认不了」。要单独说，
+        // 否则用户只看到一切正常，实际每个读都在等网络超时。
+        var timedOut = backends.Where(b => b.Online && b.ProbeTimedOut).ToList();
+
+        if (offline.Count == 0 && timedOut.Count == 0)
         {
             _lblOfflineBanner.Visible = false;
             return;
         }
 
-        var names = string.Join("、", offline.Select(b => b.Options.DisplayName));
-        _lblOfflineBanner.Text =
-            $"⚠ 后端离线（{offline.Count}/{backends.Count}）：{names} —— 这些后端上的文件暂时读不到，" +
-            "正在运行的程序可能报错；恢复后会自动继续使用。";
+        var parts = new List<string>();
+        if (offline.Count > 0)
+        {
+            var names = string.Join("、", offline.Select(b => b.Options.DisplayName));
+            parts.Add($"后端离线（{offline.Count}/{backends.Count}）：{names} —— 这些后端上的文件暂时读不到，" +
+                      "正在运行的程序可能报错；恢复后会自动继续使用。");
+        }
+
+        if (timedOut.Count > 0)
+        {
+            var names = string.Join("、", timedOut.Select(b => b.Options.DisplayName));
+            parts.Add($"后端响应超时（{timedOut.Count}/{backends.Count}）：{names} —— 暂时确认不了它是否可用，" +
+                      "这段时间访问这些后端会变慢；如果一直这样，请检查网络和存储设备。");
+        }
+
+        _lblOfflineBanner.Text = "⚠ " + string.Join("　", parts);
         _lblOfflineBanner.Visible = true;
     }
 

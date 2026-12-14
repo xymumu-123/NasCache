@@ -36,6 +36,10 @@ public sealed class BackendRuntime
     public string Id => Options.Id;
     public bool Online { get; internal set; }
     public bool Degraded { get; internal set; }
+
+    /// <summary>当前有一次探测已经超过超时窗口还没返回（后端可能只是慢，也可能已经没了）。</summary>
+    public bool ProbeTimedOut { get; internal set; }
+
     public long FreeBytes { get; internal set; }
     public long TotalBytes { get; internal set; }
     public int ConsecutiveFailures { get; internal set; }
@@ -68,8 +72,24 @@ public sealed class PoolRouter : IDisposable
     private readonly Func<string, bool>? _probe;
     private readonly Func<string, (long Free, long Total)>? _spaceQuery;
     private readonly object _sync = new();
-    private Timer? _timer;
+
+    // 探测串行化：同一个后端同时最多一个探测在飞，永不叠加。
+    // 之前用定时器直接调 ProbeAll()，而 SMB 主机不可达时 Directory.Exists 能阻塞几分钟，
+    // 于是每 1 秒都新起一次探测全部堵在那里（实测单次 312 秒），既判定不出离线，
+    // 又把线程池拖满。现在由一个专用线程轮询，慢的探测只占它自己那一个 Task。
+    private readonly object _probeSync = new();
+    private readonly Dictionary<string, ProbeFlight> _flights = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ManualResetEventSlim _probeStop = new(false);
+    private Thread? _probeThread;
     private bool _disposed;
+
+    private sealed class ProbeFlight
+    {
+        public required Task<ProbeResult> Task { get; init; }
+        public long StartedUtcTicks { get; init; }
+    }
+
+    private readonly record struct ProbeResult(bool Ok, long Free, long Total);
 
     public PoolRouter(PoolOptions options, Log log, Func<string, bool>? probe = null,
         Func<string, (long Free, long Total)>? spaceQuery = null)
@@ -138,11 +158,14 @@ public sealed class PoolRouter : IDisposable
         if (orphans > 0)
             _log.Info($"缓存目录里有 {orphans} 个已不属于当前后端的子目录，可用 `nascache prune` 查看并清理。");
 
-        ProbeAll();
-
-        var interval = Math.Max(200, _options.ProbeIntervalMs);
-        _timer = new Timer(_ => ProbeAll(), null, interval, interval);
+        // 首次探测不能阻塞挂载：只等一个很小的预算（本地盘/移动硬盘通常几毫秒就带回容量读数），
+        // SMB 不可达时不在这里等——实测这种探测能阻塞几分钟，等它等于把挂载卡死。
+        ProbeRound(waitForCompletion: true, waitBudgetMs: InitialProbeBudgetMs);
+        StartProbeLoop();
     }
+
+    /// <summary>挂载时给首轮探测的等待预算。只够本地盘返回，不够任何网络超时。</summary>
+    private const int InitialProbeBudgetMs = 300;
 
     // ---------- 健康探测 ----------
 
@@ -285,60 +308,205 @@ public sealed class PoolRouter : IDisposable
         }
     }
 
-    public void ProbeAll()
+    /// <summary>
+    /// 同步探测一轮：用于测试与手动检查。等待时最多等一个超时窗口，绝不无限等。
+    /// 后台探测走 <see cref="ProbeRound"/> 的非阻塞路径。
+    /// </summary>
+    public void ProbeAll() => ProbeRound(waitForCompletion: true);
+
+    private int EffectiveProbeTimeoutMs
     {
+        get
+        {
+            var interval = Math.Max(200, _options.ProbeIntervalMs);
+            return _options.ProbeTimeoutMs > 0
+                ? Math.Max(_options.ProbeTimeoutMs, interval)
+                : Math.Max(interval, 1000);
+        }
+    }
+
+    private void StartProbeLoop()
+    {
+        _probeThread = new Thread(ProbeLoop)
+        {
+            IsBackground = true,
+            Name = "nascache-probe",
+        };
+        _probeThread.Start();
+    }
+
+    private void ProbeLoop()
+    {
+        var interval = Math.Max(200, _options.ProbeIntervalMs);
+        while (!_disposed)
+        {
+            try
+            {
+                ProbeRound(waitForCompletion: false);
+            }
+            catch (Exception ex)
+            {
+                // 探测线程不能因为一次异常就退出，否则离线检测静默失效。
+                _log.Debug($"探测轮次异常：{ex.Message}");
+            }
+
+            if (_probeStop.Wait(interval)) return;
+        }
+    }
+
+    /// <summary>
+    /// 探测一轮。<paramref name="waitForCompletion"/> 为 true 时等本次结果（最多一个超时窗口）；
+    /// 为 false 时只登记结果或按超时记一次失败，不等待——后台线程用，保证慢探测不堆叠。
+    /// </summary>
+    private void ProbeRound(bool waitForCompletion, int? waitBudgetMs = null)
+    {
+        if (_disposed) return;
+
+        var timeout = EffectiveProbeTimeoutMs;
+
         foreach (var id in _order)
         {
-            var runtime = _backends[id];
-            bool ok;
-            try
-            {
-                ok = _probe?.Invoke(runtime.Root) ?? Directory.Exists(runtime.Root);
-            }
-            catch
-            {
-                ok = false;
-            }
+            if (_disposed) return;
+            if (!_backends.TryGetValue(id, out var runtime)) continue;
 
-            if (ok)
+            Task<ProbeResult>? flight;
+            long started;
+            var startedNow = false;
+
+            lock (_probeSync)
             {
-                runtime.ConsecutiveFailures = 0;
-                runtime.Degraded = false;
-                if (!runtime.Online)
+                if (_flights.TryGetValue(id, out var existing))
                 {
-                    runtime.Online = true;
-                    runtime.OfflineSinceUtcTicks = 0;
-                    _log.Info($"后端已恢复：{runtime.Options.DisplayName}");
-                    lock (_sync) _offlineEmptyWarned.Clear();
-                    FlushPendingCleanup(runtime);
-                    Raise(runtime);
+                    flight = existing.Task;
+                    started = existing.StartedUtcTicks;
                 }
-            }
-            else
-            {
-                runtime.ConsecutiveFailures++;
-                runtime.Degraded = runtime.Online;
-                var elapsed = runtime.ConsecutiveFailures * Math.Max(200, _options.ProbeIntervalMs);
-                if (runtime.Online && elapsed >= _options.OfflineAfterMs)
+                else
                 {
-                    runtime.Online = false;
-                    runtime.OfflineSinceUtcTicks = DateTime.UtcNow.Ticks;
-                    _log.Warn($"后端离线：{runtime.Options.DisplayName}（连续 {runtime.ConsecutiveFailures} 次探测失败）");
-                    Raise(runtime);
+                    // 取字段的本地副本：探测可能在其他线程上跑很久，闭包里不直接碰实例状态。
+                    var root = runtime.Root;
+                    var probe = _probe;
+                    var space = _spaceQuery;
+                    var task = Task.Run(() => RunProbe(root, probe, space));
+                    flight = task;
+                    started = DateTime.UtcNow.Ticks;
+                    _flights[id] = new ProbeFlight { Task = task, StartedUtcTicks = started };
+                    startedNow = true;
                 }
             }
 
-            try
+            if (flight == null) continue;
+
+            if (waitForCompletion && startedNow)
             {
-                var space = _spaceQuery?.Invoke(runtime.Root) ?? VolumeInfo.Query(runtime.Root);
-                runtime.FreeBytes = space.Free;
-                runtime.TotalBytes = space.Total;
+                var budget = waitBudgetMs.HasValue ? Math.Min(waitBudgetMs.Value, timeout) : timeout;
+                flight.Wait(Math.Max(0, budget));
             }
-            catch
+
+            if (flight.IsCompleted)
             {
-                // 保留上一次的读数
+                var result = flight.Status == TaskStatus.RanToCompletion
+                    ? flight.Result
+                    : new ProbeResult(false, 0, 0);
+                lock (_probeSync) _flights.Remove(id);
+                ApplyProbeResult(runtime, result);
+                continue;
+            }
+
+            var elapsedMs = (DateTime.UtcNow.Ticks - started) / TimeSpan.TicksPerMillisecond;
+            if (elapsedMs >= timeout)
+            {
+                // 还在飞但已超窗口：按一次失败记，让「离线」能在阈值内被判出来。
+                // 不新建探测——同一后端同时只有一个在飞，这是不堆叠的关键。
+                MarkTimedOut(runtime);
             }
         }
+    }
+
+    private ProbeResult RunProbe(string root, Func<string, bool>? probe, Func<string, (long Free, long Total)>? space)
+    {
+        bool ok;
+        try
+        {
+            ok = probe?.Invoke(root) ?? Directory.Exists(root);
+        }
+        catch
+        {
+            ok = false;
+        }
+
+        if (!ok) return new ProbeResult(false, 0, 0);
+
+        long free = 0, total = 0;
+        try
+        {
+            var query = space?.Invoke(root) ?? VolumeInfo.Query(root);
+            free = query.Free;
+            total = query.Total;
+        }
+        catch
+        {
+            // 空间读不出来不影响「在线」这个判定，保留上一次读数。
+        }
+
+        return new ProbeResult(true, free, total);
+    }
+
+    private void ApplyProbeResult(BackendRuntime runtime, ProbeResult result)
+    {
+        if (result.Ok)
+        {
+            runtime.ConsecutiveFailures = 0;
+            runtime.Degraded = false;
+            runtime.ProbeTimedOut = false;
+            if (result.Total > 0)
+            {
+                runtime.FreeBytes = result.Free;
+                runtime.TotalBytes = result.Total;
+            }
+
+            if (!runtime.Online)
+            {
+                runtime.Online = true;
+                runtime.OfflineSinceUtcTicks = 0;
+                _log.Info($"后端已恢复：{runtime.Options.DisplayName}");
+                lock (_sync) _offlineEmptyWarned.Clear();
+                FlushPendingCleanup(runtime);
+                Raise(runtime);
+            }
+
+            return;
+        }
+
+        MarkFailed(runtime);
+    }
+
+    private void MarkTimedOut(BackendRuntime runtime)
+    {
+        if (!runtime.ProbeTimedOut)
+        {
+            runtime.ProbeTimedOut = true;
+            _log.Warn($"后端探测超时：{runtime.Options.DisplayName}" +
+                      $"（超过 {EffectiveProbeTimeoutMs} ms 未返回，先按失败计，仍在等它返回）");
+        }
+
+        MarkFailed(runtime);
+    }
+
+    private void MarkFailed(BackendRuntime runtime)
+    {
+        // 探测可能长期卡住，失败次数只用于算离线阈值，封顶避免无限增长。
+        if (runtime.ConsecutiveFailures < 10_000) runtime.ConsecutiveFailures++;
+        runtime.Degraded = runtime.Online;
+
+        var elapsed = runtime.ConsecutiveFailures * Math.Max(200, _options.ProbeIntervalMs);
+        if (!runtime.Online || elapsed < _options.OfflineAfterMs) return;
+
+        runtime.Online = false;
+        runtime.OfflineSinceUtcTicks = DateTime.UtcNow.Ticks;
+        _log.Warn(runtime.ProbeTimedOut
+            ? $"后端离线：{runtime.Options.DisplayName}（探测超时，连续 {runtime.ConsecutiveFailures} 次未确认在线）"
+            : $"后端离线：{runtime.Options.DisplayName}（连续 {runtime.ConsecutiveFailures} 次探测失败）");
+        Raise(runtime);
     }
 
     private void Raise(BackendRuntime runtime) =>
@@ -890,7 +1058,23 @@ public sealed class PoolRouter : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _timer?.Dispose();
+
+        // 探测线程可能正卡在一个无法取消的 Directory.Exists 上（SMB 不可达时要几分钟）。
+        // 它是后台线程，不阻止进程退出；Join 只等一小会儿，等不到就不等了，
+        // 也不释放 _probeStop，避免线程还在 Wait 时抛 ObjectDisposedException。
+        _probeStop.Set();
+        var joined = true;
+        try
+        {
+            joined = _probeThread?.Join(TimeSpan.FromMilliseconds(1500)) ?? true;
+        }
+        catch
+        {
+            joined = false;
+        }
+
+        if (joined) _probeStop.Dispose();
+
         foreach (var runtime in _backends.Values) runtime.Engine.Dispose();
         _index.Dispose();
     }

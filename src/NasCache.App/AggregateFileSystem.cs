@@ -606,7 +606,7 @@ public sealed class AggregateFileSystem : IDokanOperations
         _ => NtStatus.Error,
     };
 
-    private static NtStatus Map(Exception ex) => ex switch
+    internal static NtStatus Map(Exception ex) => ex switch
     {
         UnauthorizedAccessException => NtStatus.AccessDenied,
         FileNotFoundException => NtStatus.ObjectNameNotFound,
@@ -615,7 +615,18 @@ public sealed class AggregateFileSystem : IDokanOperations
         IOException io when (io.HResult & 0xFFFF) is 183 or 80 => NtStatus.ObjectNameCollision,
         IOException io when (io.HResult & 0xFFFF) is 32 or 33 => NtStatus.SharingViolation,
         IOException io when (io.HResult & 0xFFFF) is 39 or 112 => NtStatus.DiskFull,
-        IOException io when (io.HResult & 0xFFFF) is 59 or 64 or 67 or 53 => NtStatus.NoSuchDevice,
+
+        // 物理写保护（U 盘 / SD 卡开关）和「设备未就绪」（读卡器没插卡）：
+        // 前者是权限类拒绝，后者是设备不在，都不要落成通用错误。
+        IOException io when (io.HResult & 0xFFFF) is 19 => NtStatus.AccessDenied,
+        IOException io when (io.HResult & 0xFFFF) is 21 => NtStatus.NoSuchDevice,
+
+        // 后端掉线在网络路径上的几种常见码：53 找不到网络路径、59 意外网络错误、
+        // 64 网络名不再可用、67 找不到网络名、121 信号灯超时、1231 网络不可达、
+        // 1232 主机不可达、12002 请求超时。这些全都应该表现为「设备未就绪」，
+        // 而不是一个让程序无法解释的通用错误——NAS 关机时最常见的就是 1231。
+        IOException io when (io.HResult & 0xFFFF) is 59 or 64 or 67 or 53 or 121 or 1231 or 1232 or 12002
+            => NtStatus.NoSuchDevice,
         IOException => NtStatus.Error,
         _ => NtStatus.Error,
     };

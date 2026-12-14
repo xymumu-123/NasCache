@@ -104,6 +104,15 @@ public sealed class PoolOptions
 
     public int OfflineAfterMs { get; set; } = 3000;
 
+    /// <summary>
+    /// 单次探测允许的耗时上限。0 表示自动（取探测间隔，最少 1000ms）。
+    /// 超过它还没返回，就当这一次探测失败，而不是一直等——SMB 主机不可达时
+    /// <c>Directory.Exists</c> 能阻塞几分钟，等它返回等于放弃了离线检测。
+    /// 取「间隔」而不是「若干倍间隔」，是为了让离线判定仍落在 OfflineAfterMs 附近
+    /// （实测 1 秒间隔 / 3 秒阈值时，1.9 秒标超时、3 秒判离线）。
+    /// </summary>
+    public int ProbeTimeoutMs { get; set; }
+
     /// <summary>列举时跳过的目录名（如 $RECYCLE.BIN）。不承担安全职责。</summary>
     public List<string> Exclusions { get; set; } = new() { "$RECYCLE.BIN", "System Volume Information" };
 
@@ -213,6 +222,8 @@ public sealed class PoolOptions
         Exclusions ??= new List<string>();
         if (ProbeIntervalMs < 200) ProbeIntervalMs = 200;
         if (OfflineAfterMs < ProbeIntervalMs) OfflineAfterMs = Math.Max(ProbeIntervalMs * 3, 1000);
+        if (ProbeTimeoutMs <= 0) ProbeTimeoutMs = Math.Max(ProbeIntervalMs, 1000);
+        if (ProbeTimeoutMs < ProbeIntervalMs) ProbeTimeoutMs = ProbeIntervalMs;
         if (ReserveBytes is < 0) ReserveBytes = 0;
     }
 

@@ -34,8 +34,13 @@ public static class Placement
         return Math.Max(MinimumReserveBytes, percent);
     }
 
-    public static bool HasRoom(in BackendCandidate candidate, long? reserveOverride) =>
-        candidate.FreeBytes - Reserve(candidate.TotalBytes, reserveOverride) > 0;
+    public static bool HasRoom(in BackendCandidate candidate, long? reserveOverride)
+    {
+        // 容量读数未知（刚挂载还没探测到、或这个后端根本读不出卷信息）时不拦写：
+        // 「拿不到容量」不等于「没有容量」。真按 0 处理会让挂载后的头几秒所有创建都失败。
+        if (candidate.TotalBytes <= 0) return true;
+        return candidate.FreeBytes - Reserve(candidate.TotalBytes, reserveOverride) > 0;
+    }
 
     /// <summary>
     /// 选一个后端。顺序策略取列表中第一个可用者；MostFree 取（剩余 - 预留）最大者。
