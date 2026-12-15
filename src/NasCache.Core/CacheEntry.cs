@@ -39,6 +39,26 @@ public static class CacheKeys
     }
 }
 
+/// <summary>
+/// 进程内单调递增的访问序号。时间戳在同一毫秒内可能相同，无法区分先后；
+/// 整文件与块共用这一个序号，才能在同一队列里严格比较「谁更久没被访问」。
+/// </summary>
+internal static class AccessClock
+{
+    // 起点取当前时间戳，保证运行期分配的序号大于重启加载时沿用的历史时间戳。
+    private static long _seq = DateTime.UtcNow.Ticks;
+
+    public static long Next() => Interlocked.Increment(ref _seq);
+
+    /// <summary>重启恢复：沿用持久化的访问时间作为排序依据，但不能超过当前序号起点。</summary>
+    public static long FromTimestamp(long utcTicks)
+    {
+        if (utcTicks <= 0) return 0;
+        var current = Volatile.Read(ref _seq);
+        return utcTicks < current ? utcTicks : current;
+    }
+}
+
 /// <summary>SSD 档缓存条目，元数据以 JSON 旁车文件持久化。</summary>
 public sealed class CacheEntry
 {
@@ -53,6 +73,12 @@ public sealed class CacheEntry
     [JsonIgnore] public string BlobPath { get; set; } = "";
     [JsonIgnore] public volatile bool Dirty;
 
+    /// <summary>最近一次被访问的进程内序号，用于与块缓存在同一队列里比较新旧。</summary>
+    [JsonIgnore] internal long AccessSeq;
+
+    /// <summary>在 SSD 淘汰队列中的位置（由 SsdCacheStore 维护）。</summary>
+    [JsonIgnore] internal LinkedListNode<CacheEntry>? LruNode;
+
     private int _openCount;
     private volatile bool _evicted;
     [JsonIgnore] public int OpenCount => Volatile.Read(ref _openCount);
@@ -61,13 +87,6 @@ public sealed class CacheEntry
 
     public bool Matches(FileStamp stamp) =>
         Length == stamp.Length && LastWriteUtcTicks == stamp.LastWriteUtcTicks;
-
-    public void Touch()
-    {
-        LastAccessUtcTicks = DateTime.UtcNow.Ticks;
-        Hits++;
-        Dirty = true;
-    }
 
     /// <summary>引用计数 + 淘汰标记检查，防止句柄打开与 LRU 淘汰竞态导致读到已删除的对象。</summary>
     public bool TryPin()

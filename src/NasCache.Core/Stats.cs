@@ -25,6 +25,7 @@ public sealed class CacheStats
     private long _filesCached;
     private long _opens;
     private long _openHits;
+    private long _writeFailures;
 
     public long SmbReadBytes => Interlocked.Read(ref _smbReadBytes);
     public long SmbReadOps => Interlocked.Read(ref _smbReadOps);
@@ -36,6 +37,8 @@ public sealed class CacheStats
     public long FilesCached => Interlocked.Read(ref _filesCached);
     public long Opens => Interlocked.Read(ref _opens);
     public long OpenHits => Interlocked.Read(ref _openHits);
+    /// <summary>写入缓存盘失败的次数（空间不足、权限不足等）。</summary>
+    public long WriteFailures => Interlocked.Read(ref _writeFailures);
 
     public long ReadOps => _ops.Sum();
     public long ReadBytes => _bytes.Sum();
@@ -78,9 +81,15 @@ public sealed class CacheStats
 
     public void RecordFileCached() => Interlocked.Increment(ref _filesCached);
 
-    public void RecordEviction(long bytes)
+    public void RecordWriteFailure() => Interlocked.Increment(ref _writeFailures);
+
+    public void RecordEviction(long bytes) => RecordEviction(1, bytes);
+
+    /// <summary>记录淘汰：<paramref name="count"/> 为被淘汰的对象个数（整文件 + 块）。</summary>
+    public void RecordEviction(int count, long bytes)
     {
-        Interlocked.Increment(ref _evictions);
+        if (count <= 0) return;
+        Interlocked.Add(ref _evictions, count);
         if (bytes > 0) Interlocked.Add(ref _evictedBytes, bytes);
     }
 
@@ -117,6 +126,7 @@ public sealed class CacheStats
             Invalidations = Invalidations,
             Evictions = Evictions,
             EvictedBytes = EvictedBytes,
+            WriteFailures = WriteFailures,
             CachedBytes = cachedBytes,
             CachedFiles = cachedFiles,
             ChunkCachedBytes = chunkBytes,
@@ -154,6 +164,7 @@ public sealed class CacheStatsSnapshot
     public long Invalidations { get; set; }
     public long Evictions { get; set; }
     public long EvictedBytes { get; set; }
+    public long WriteFailures { get; set; }
     public long CachedBytes { get; set; }
     public int CachedFiles { get; set; }
     public long ChunkCachedBytes { get; set; }
@@ -189,7 +200,8 @@ public sealed class CacheStatsSnapshot
     public string ToConsoleLine() =>
         $"命中率 {HitRate:P1}（打开 {OpenHitRate:P1}）| 读 {FormatSize(ReadBytes)} | 后端流量 {FormatSize(NetworkReadBytes)} | " +
         $"SSD 缓存 {FormatSize(CachedBytes)}/{CachedFiles} 个文件 | 块缓存 {FormatSize(ChunkCachedBytes)}/{ChunkCachedChunks} 块 | " +
-        $"RAM {FormatSize(RamCachedBytes)}（整文件 {FormatSize(RamFileBytes)}/{RamCachedFiles}，热块 {FormatSize(RamChunkBytes)}/{RamChunkChunks}） | 淘汰 {Evictions}";
+        $"RAM {FormatSize(RamCachedBytes)}（整文件 {FormatSize(RamFileBytes)}/{RamCachedFiles}，热块 {FormatSize(RamChunkBytes)}/{RamChunkChunks}） | 淘汰 {Evictions}" +
+        (WriteFailures > 0 ? $" | 缓存写入失败 {WriteFailures} 次" : string.Empty);
 
     public static string FormatSize(double bytes)
     {

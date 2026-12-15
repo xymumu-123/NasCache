@@ -21,12 +21,14 @@ public sealed class MemoryReadHandle : ICachedReadHandle
 {
     private readonly byte[] _data;
     private readonly CacheStats _stats;
+    private readonly Action? _onRead;
 
-    public MemoryReadHandle(byte[] data, FileStamp stamp, CacheStats stats)
+    public MemoryReadHandle(byte[] data, FileStamp stamp, CacheStats stats, Action? onRead = null)
     {
         _data = data;
         Stamp = stamp;
         _stats = stats;
+        _onRead = onRead;
     }
 
     public long Length => _data.Length;
@@ -39,6 +41,7 @@ public sealed class MemoryReadHandle : ICachedReadHandle
         var count = (int)Math.Min(buffer.Length, _data.Length - offset);
         _data.AsSpan((int)offset, count).CopyTo(buffer);
         _stats.RecordRead(count, CacheTier.Ram);
+        if (count > 0) _onRead?.Invoke();
         return count;
     }
 
@@ -54,13 +57,15 @@ public sealed class BlobReadHandle : ICachedReadHandle
     private readonly SafeFileHandle _handle;
     private readonly CacheStats _stats;
     private readonly Action<CacheEntry>? _onAccess;
+    private readonly Action<CacheEntry>? _onRead;
     private int _disposed;
 
-    public BlobReadHandle(CacheEntry entry, CacheStats stats, Action<CacheEntry>? onAccess)
+    public BlobReadHandle(CacheEntry entry, CacheStats stats, Action<CacheEntry>? onAccess, Action<CacheEntry>? onRead = null)
     {
         _entry = entry;
         _stats = stats;
         _onAccess = onAccess;
+        _onRead = onRead;
 
         if (!entry.TryPin()) throw new IOException($"缓存对象已被淘汰：{entry.VirtualPath}");
         try
@@ -89,6 +94,8 @@ public sealed class BlobReadHandle : ICachedReadHandle
         var read = RandomAccess.Read(_handle, buffer[..want], offset);
         if (read < want) buffer.Slice(read, want - read).Clear();
         _stats.RecordRead(read, CacheTier.Ssd);
+        // 「最近访问」以最后一次真正读到数据为准，而不是只算打开那一刻。
+        if (read > 0) _onRead?.Invoke(_entry);
         return read;
     }
 

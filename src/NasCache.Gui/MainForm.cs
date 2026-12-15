@@ -1938,7 +1938,7 @@ public sealed class MainForm : Form
     private sealed record PoolStats(
         long ReadOps, long ReadBytes, long CacheOps, long BackendBytes,
         long Evictions, long EvictedBytes, long CachedBytes, int CachedFiles,
-        long ChunkBytes, int ChunkCount, long RamBytes, long Opens, long OpenHits)
+        long ChunkBytes, int ChunkCount, long RamBytes, long Opens, long OpenHits, long WriteFailures)
     {
         public double HitRate => ReadOps == 0 ? 0 : (double)CacheOps / ReadOps;
         public double OpenHitRate => Opens == 0 ? 0 : (double)OpenHits / Opens;
@@ -1950,6 +1950,7 @@ public sealed class MainForm : Form
 
         long readOps = 0, readBytes = 0, cacheOps = 0, backendBytes = 0;
         long evictions = 0, evictedBytes = 0, cachedBytes = 0, chunkBytes = 0, ramBytes = 0, opens = 0, openHits = 0;
+        long writeFailures = 0;
         var cachedFiles = 0;
         var chunkCount = 0;
 
@@ -1962,6 +1963,7 @@ public sealed class MainForm : Form
             backendBytes += stats.SmbReadBytes;
             evictions += stats.Evictions;
             evictedBytes += stats.EvictedBytes;
+            writeFailures += stats.WriteFailures;
             opens += stats.Opens;
             openHits += stats.OpenHits;
             cachedBytes += backend.Engine.CachedBytes;
@@ -1972,7 +1974,7 @@ public sealed class MainForm : Form
         }
 
         return new PoolStats(readOps, readBytes, cacheOps, backendBytes, evictions, evictedBytes,
-            cachedBytes, cachedFiles, chunkBytes, chunkCount, ramBytes, opens, openHits);
+            cachedBytes, cachedFiles, chunkBytes, chunkCount, ramBytes, opens, openHits, writeFailures);
     }
 
     private void UpdateStatus()
@@ -1990,6 +1992,7 @@ public sealed class MainForm : Form
             _lblFiles.Text = "缓存文件：-";
             _lblOpenHit.Text = "打开命中率：-";
             _lblOfflineBanner.Visible = false;
+            _lblStatus.ForeColor = SystemColors.ControlText;
             _barSsd.Value = 0;
             _chart.Invalidate();
             UpdateTrayText(null);
@@ -2002,11 +2005,16 @@ public sealed class MainForm : Form
 
         var offlineCount = backends.Count(b => !b.Online);
         var timeoutCount = backends.Count(b => b.Online && b.ProbeTimedOut);
+        var writeFailNote = stats.WriteFailures > 0
+            ? $"｜缓存盘写入失败 {stats.WriteFailures} 次（请检查缓存盘空间）"
+            : string.Empty;
         _lblStatus.Text = $"状态：已挂载 {_activePool.MountPoint}\\ → {backends.Count} 个后端" +
                           (offlineCount > 0 ? $"｜{offlineCount} 个离线" : string.Empty) +
                           (timeoutCount > 0 ? $"｜{timeoutCount} 个响应超时" : string.Empty) +
                           (_fillStatus != null ? "｜" + _fillStatus : string.Empty) +
-                          (_hasPendingChanges ? "｜设置已修改，需重新挂载生效" : string.Empty);
+                          (_hasPendingChanges ? "｜设置已修改，需重新挂载生效" : string.Empty) +
+                          writeFailNote;
+        _lblStatus.ForeColor = stats.WriteFailures > 0 ? Color.Firebrick : SystemColors.ControlText;
         _lblHit.Text = $"命中率：{stats.HitRate:P1}";
         _lblRead.Text = $"读取量：{CacheStatsSnapshot.FormatSize(stats.ReadBytes)}";
         _lblNet.Text = $"后端流量：{CacheStatsSnapshot.FormatSize(stats.BackendBytes)}";

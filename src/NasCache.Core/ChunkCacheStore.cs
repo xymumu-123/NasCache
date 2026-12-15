@@ -32,7 +32,11 @@ public sealed class ChunkCacheStore : IDisposable
     {
         public int Length;
         public long LastAccessUtcTicks;
+        public long AccessSeq;
         public int Hits;
+        public FileSet? Set;
+        public int Index;
+        public LinkedListNode<ChunkRecord>? Node;
     }
 
     private sealed class FileSet
@@ -60,7 +64,10 @@ public sealed class ChunkCacheStore : IDisposable
 
     private readonly object _sync = new();
     private readonly Dictionary<string, FileSet> _sets = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>块级 LRU 队列：头部最近访问，尾部最久未访问。与整文件共用同一个上限，由 CacheEngine 统一淘汰。</summary>
+    private readonly LinkedList<ChunkRecord> _lru = new();
     private readonly HashSet<string> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private int _writeFailureLogs;
     private readonly HashSet<string> _promoting = new(StringComparer.OrdinalIgnoreCase);
     private readonly CacheOptions _options;
     private readonly CacheStats _stats;
@@ -200,6 +207,26 @@ public sealed class ChunkCacheStore : IDisposable
             }
         }
 
+        // 重启后按块文件的写入时间恢复队列顺序，越旧的越靠队尾。
+        var ordered = new List<(ChunkRecord Record, FileSet Set, int Index)>();
+        lock (_sync)
+        {
+            foreach (var set in _sets.Values)
+            foreach (var pair in set.Chunks)
+                ordered.Add((pair.Value, set, pair.Key));
+
+            ordered.Sort((a, b) => a.Record.LastAccessUtcTicks.CompareTo(b.Record.LastAccessUtcTicks));
+            foreach (var item in ordered)
+            {
+                item.Record.Set = item.Set;
+                item.Record.Index = item.Index;
+                item.Record.AccessSeq = AccessClock.FromTimestamp(item.Record.LastAccessUtcTicks);
+                var node = new LinkedListNode<ChunkRecord>(item.Record);
+                _lru.AddFirst(node);
+                item.Record.Node = node;
+            }
+        }
+
         _log.Info($"块缓存索引加载完成：{loadedSets} 个文件 / {loadedChunks} 块，{CacheStatsSnapshot.FormatSize(TotalBytes)}");
     }
 
@@ -253,6 +280,8 @@ public sealed class ChunkCacheStore : IDisposable
             var copy = Math.Min(destination.Length, cached.Length - offsetInChunk);
             cached.AsSpan(offsetInChunk, copy).CopyTo(destination[..copy]);
             if (copy < destination.Length) destination[copy..].Clear();
+            // 从 RAM 命中同样算这个块最近被读过，避免它因为 SSD 侧时间陈旧而被提前淘汰。
+            TouchRecord(virtualPath, index, countHit: false);
             return ChunkReadResult.Ram;
         }
 
@@ -266,7 +295,9 @@ public sealed class ChunkCacheStore : IDisposable
             if (!set.Chunks.TryGetValue(index, out var chunk)) return ChunkReadResult.Miss;
 
             chunk.LastAccessUtcTicks = DateTime.UtcNow.Ticks;
+            chunk.AccessSeq = AccessClock.Next();
             chunk.Hits++;
+            MoveToFront(chunk);
             hits = chunk.Hits;
             path = Path.Combine(set.Directory, index + ".bin");
             length = chunk.Length;
@@ -408,46 +439,80 @@ public sealed class ChunkCacheStore : IDisposable
         }
     }
 
-    /// <summary>块级 LRU 淘汰到指定容量以内，返回淘汰的块数。</summary>
-    public int EvictToLimit(long limitBytes)
+    private void MoveToFront(ChunkRecord record)
     {
-        var paths = new List<string>();
-        long evictedBytes = 0;
+        if (record.Node == null || record.Node.List != _lru) return;
+        _lru.Remove(record.Node);
+        _lru.AddFirst(record.Node);
+    }
 
+    private void UnlinkChunk(ChunkRecord record)
+    {
+        if (record.Node != null)
+        {
+            if (record.Node.List == _lru) _lru.Remove(record.Node);
+            record.Node = null;
+        }
+    }
+
+    private void TouchRecord(string virtualPath, int index, bool countHit)
+    {
         lock (_sync)
         {
-            if (_totalBytes <= limitBytes) return 0;
+            if (!_sets.TryGetValue(virtualPath, out var set)) return;
+            if (!set.Chunks.TryGetValue(index, out var chunk)) return;
+            chunk.LastAccessUtcTicks = DateTime.UtcNow.Ticks;
+            chunk.AccessSeq = AccessClock.Next();
+            if (countHit) chunk.Hits++;
+            MoveToFront(chunk);
+        }
+    }
 
-            var candidates = new List<(FileSet Set, int Index, ChunkRecord Record)>();
-            foreach (var set in _sets.Values)
-            foreach (var pair in set.Chunks)
-                candidates.Add((set, pair.Key, pair.Value));
-
-            candidates.Sort((a, b) => a.Record.LastAccessUtcTicks.CompareTo(b.Record.LastAccessUtcTicks));
-
-            foreach (var candidate in candidates)
+    /// <summary>队列中最久未访问的块序号，没有则返回 null。</summary>
+    internal long? OldestEvictableSeq
+    {
+        get
+        {
+            lock (_sync)
             {
-                if (_totalBytes <= limitBytes) break;
-                candidate.Set.Chunks.Remove(candidate.Index);
-                candidate.Set.Bytes -= candidate.Record.Length;
-                _totalBytes -= candidate.Record.Length;
-                _chunkCount--;
-                evictedBytes += candidate.Record.Length;
-                paths.Add(Path.Combine(candidate.Set.Directory, candidate.Index + ".bin"));
+                return _lru.Last?.Value.AccessSeq;
+            }
+        }
+    }
+
+    /// <summary>淘汰队列尾部最久未访问的块。返回 false 表示没有可淘汰项。</summary>
+    internal bool TryEvictOldest(out long evictedBytes)
+    {
+        evictedBytes = 0;
+        string? path = null;
+        lock (_sync)
+        {
+            var node = _lru.Last;
+            if (node == null) return false;
+
+            var record = node.Value;
+            _lru.RemoveLast();
+            record.Node = null;
+            var set = record.Set;
+            record.Set = null;
+            if (set != null)
+            {
+                if (set.Chunks.TryGetValue(record.Index, out var current) && ReferenceEquals(current, record))
+                    set.Chunks.Remove(record.Index);
+                set.Bytes -= record.Length;
+                if (set.Bytes < 0) set.Bytes = 0;
+                path = Path.Combine(set.Directory, record.Index + ".bin");
             }
 
+            _totalBytes -= record.Length;
+            _chunkCount--;
             if (_totalBytes < 0) _totalBytes = 0;
             if (_chunkCount < 0) _chunkCount = 0;
+            evictedBytes = record.Length;
         }
 
-        foreach (var path in paths) TryDelete(path);
-        if (paths.Count > 0)
-        {
-            _stats.RecordEviction(evictedBytes);
-            _log.Debug($"块缓存超出容量，淘汰 {paths.Count} 块，释放 {CacheStatsSnapshot.FormatSize(evictedBytes)}");
-        }
-
-        return paths.Count;
+        if (path != null) TryDelete(path);
+        return true;
     }
 
     public bool Invalidate(string virtualPath, string reason)
@@ -473,6 +538,7 @@ public sealed class ChunkCacheStore : IDisposable
         {
             all = _sets.Values.ToList();
             _sets.Clear();
+            _lru.Clear();
             _totalBytes = 0;
             _chunkCount = 0;
         }
@@ -506,7 +572,12 @@ public sealed class ChunkCacheStore : IDisposable
             }
             catch (Exception ex)
             {
-                _log.Debug($"块缓存写入失败 {item.VirtualPath} 块 {item.Index}：{ex.Message}");
+                _stats.RecordWriteFailure();
+                var count = Interlocked.Increment(ref _writeFailureLogs);
+                if (count == 1 || count % 100 == 0)
+                    _log.Warn($"块缓存写入失败 {item.VirtualPath} 块 {item.Index}（累计 {_stats.WriteFailures} 次，请检查缓存盘空间）：{ex.Message}");
+                else
+                    _log.Debug($"块缓存写入失败 {item.VirtualPath} 块 {item.Index}：{ex.Message}");
             }
             finally
             {
@@ -553,17 +624,26 @@ public sealed class ChunkCacheStore : IDisposable
             {
                 _totalBytes -= existing.Length;
                 current.Bytes -= existing.Length;
+                UnlinkChunk(existing);
+                existing.Set = null;
             }
             else
             {
                 _chunkCount++;
             }
 
-            current.Chunks[item.Index] = new ChunkRecord
+            var record = new ChunkRecord
             {
                 Length = item.Length,
                 LastAccessUtcTicks = DateTime.UtcNow.Ticks,
+                AccessSeq = AccessClock.Next(),
+                Set = current,
+                Index = item.Index,
             };
+            var node = new LinkedListNode<ChunkRecord>(record);
+            _lru.AddFirst(node);
+            record.Node = node;
+            current.Chunks[item.Index] = record;
             current.Bytes += item.Length;
             _totalBytes += item.Length;
         }
@@ -579,6 +659,8 @@ public sealed class ChunkCacheStore : IDisposable
             if (!_sets.TryGetValue(virtualPath, out var set)) return;
             if (!set.Chunks.TryGetValue(index, out var record)) return;
             set.Chunks.Remove(index);
+            UnlinkChunk(record);
+            record.Set = null;
             set.Bytes -= record.Length;
             _totalBytes -= record.Length;
             _chunkCount--;
@@ -594,6 +676,11 @@ public sealed class ChunkCacheStore : IDisposable
     {
         if (_sets.TryGetValue(set.VirtualPath, out var current) && ReferenceEquals(current, set))
             _sets.Remove(set.VirtualPath);
+        foreach (var chunk in set.Chunks.Values)
+        {
+            UnlinkChunk(chunk);
+            chunk.Set = null;
+        }
         _totalBytes -= set.Bytes;
         _chunkCount -= set.Chunks.Count;
         if (_totalBytes < 0) _totalBytes = 0;

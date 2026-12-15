@@ -20,6 +20,9 @@ public sealed class CacheEngine : IDisposable
     private readonly object _fillLock = new();
     private readonly object _promoteLock = new();
     private readonly HashSet<string> _promoting = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _evictLock = new();
+    private readonly AutoResetEvent _evictSignal = new(false);
+    private readonly Thread _evictThread;
     private readonly Timer _timer;
     private int _disposed;
 
@@ -45,7 +48,14 @@ public sealed class CacheEngine : IDisposable
         _ssd = new SsdCacheStore(options, _stats, log);
         if (options.RamCacheEnabled && options.RamCacheSizeBytes > 0)
             _ram = new RamCacheStore(options.RamCacheSizeBytes);
-        _chunks = new ChunkCacheStore(options, _stats, log, _ram) { OnCommitted = EnforceCapacity };
+        _chunks = new ChunkCacheStore(options, _stats, log, _ram) { OnCommitted = RequestEnforceCapacity };
+
+        _evictThread = new Thread(EvictLoop)
+        {
+            IsBackground = true,
+            Name = "NasCache-Evict",
+        };
+        _evictThread.Start();
 
         var interval = TimeSpan.FromSeconds(Math.Max(1, options.StatsIntervalSeconds));
         _timer = new Timer(_ => Maintenance(), null, interval, interval);
@@ -59,19 +69,81 @@ public sealed class CacheEngine : IDisposable
     }
 
     /// <summary>
-    /// 整文件缓存与块缓存共用 SSD 上限。超出时先淘汰块缓存（可随时重取），
-    /// 保住小文件的整文件缓存。
+    /// 整文件缓存与块缓存共用同一个 SSD 上限、同一条 LRU 队列：
+    /// 谁最久没有被读到，谁就先被淘汰；不再按「整文件优先、块让位」分先后。
+    /// 进来多少就腾出多少空间（直到不超过上限为止），不提前多淘汰。
     /// </summary>
     private void EnforceCapacity()
     {
         var limit = _options.SsdCacheSizeBytes;
         if (limit == long.MaxValue) return;
 
-        var chunkBudget = Math.Max(0, limit - _ssd.TotalBytes);
-        if (_chunks.TotalBytes > chunkBudget) _chunks.EvictToLimit(chunkBudget);
+        lock (_evictLock)
+        {
+            var total = _ssd.TotalBytes + _chunks.TotalBytes;
+            if (total <= limit) return;
 
-        var fileBudget = Math.Max(0, limit - _chunks.TotalBytes);
-        if (_ssd.TotalBytes > fileBudget) _ssd.EvictToLimit(fileBudget);
+            var evictedFiles = 0;
+            var evictedChunks = 0;
+            long evictedBytes = 0;
+
+            while (total > limit)
+            {
+                var fileSeq = _ssd.OldestEvictableSeq;
+                var chunkSeq = _chunks.OldestEvictableSeq;
+                if (fileSeq == null && chunkSeq == null)
+                {
+                    _log.Warn($"SSD 缓存已超出上限（{CacheStatsSnapshot.FormatSize(total)} / 上限 {CacheStatsSnapshot.FormatSize(limit)}），所有条目都在使用中，暂停淘汰");
+                    break;
+                }
+
+                if (fileSeq is { } fs && (chunkSeq is null || fs <= chunkSeq.Value))
+                {
+                    if (!_ssd.TryEvictOldest(out var bytes)) continue;
+                    evictedFiles++;
+                    evictedBytes += bytes;
+                }
+                else
+                {
+                    if (!_chunks.TryEvictOldest(out var bytes)) continue;
+                    evictedChunks++;
+                    evictedBytes += bytes;
+                }
+
+                total = _ssd.TotalBytes + _chunks.TotalBytes;
+            }
+
+            if (evictedFiles > 0 || evictedChunks > 0)
+            {
+                _stats.RecordEviction(evictedFiles + evictedChunks, evictedBytes);
+                _log.Info($"缓存超出上限，已淘汰 {evictedFiles} 个整文件 / {evictedChunks} 块，释放 {CacheStatsSnapshot.FormatSize(evictedBytes)}");
+            }
+        }
+    }
+
+    /// <summary>把容量核算交给后台淘汰线程，不阻塞缓存写入路径。</summary>
+    private void RequestEnforceCapacity()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        try { _evictSignal.Set(); } catch (ObjectDisposedException) { /* 正在退出 */ }
+    }
+
+    private void EvictLoop()
+    {
+        while (true)
+        {
+            try { _evictSignal.WaitOne(); } catch (ObjectDisposedException) { break; }
+            if (Volatile.Read(ref _disposed) != 0) break;
+
+            try
+            {
+                EnforceCapacity();
+            }
+            catch (Exception ex)
+            {
+                _log.Debug($"缓存淘汰异常：{ex.Message}");
+            }
+        }
     }
 
     private readonly record struct StampCheck(FileStamp Stamp, FileMetadata Metadata, long CheckedUtcTicks);
@@ -125,14 +197,15 @@ public sealed class CacheEngine : IDisposable
                     _ram.TryGet(RamCacheStore.FileKey(virtualPath), out var ramStamp, out var data) &&
                     ramStamp.Equals(cachedStamp))
                 {
+                    _ssd.Touch(entry, countHit: true);
                     _stats.RecordOpen(true);
-                    return new MemoryReadHandle(data, cachedStamp, _stats);
+                    return new MemoryReadHandle(data, cachedStamp, _stats, () => _ssd.Touch(entry, countHit: false));
                 }
 
                 var blobHandle = TryOpenBlob(entry);
                 if (blobHandle != null)
                 {
-                    entry.Touch();
+                    _ssd.Touch(entry, countHit: true);
                     _stats.RecordOpen(true);
                     return blobHandle;
                 }
@@ -216,7 +289,7 @@ public sealed class CacheEngine : IDisposable
     {
         try
         {
-            return new BlobReadHandle(entry, _stats, MaybePromote);
+            return new BlobReadHandle(entry, _stats, MaybePromote, TouchOnRead);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
         {
@@ -227,12 +300,25 @@ public sealed class CacheEngine : IDisposable
 
     private FillSession CreateFillLocked(string virtualPath, string backendPath, FileStamp stamp)
     {
-        var session = new FillSession(virtualPath, backendPath, stamp, _options, _stats, _log, _ssd, OnFillCompleted);
+        FillSession session;
+        try
+        {
+            session = new FillSession(virtualPath, backendPath, stamp, _options, _stats, _log, _ssd, OnFillCompleted);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _stats.RecordWriteFailure();
+            _log.Warn($"无法创建缓存临时文件 {virtualPath}（请检查缓存盘空间）：{ex.Message}");
+            throw;
+        }
+
         _fills[virtualPath] = session;
         _log.Debug($"缓存未命中，开始填充：{virtualPath}（{CacheStatsSnapshot.FormatSize(stamp.Length)}）");
         session.Start();
         return session;
     }
+
+    private void TouchOnRead(CacheEntry entry) => _ssd.Touch(entry, countHit: false);
 
     private void OnFillCompleted(FillSession session, CacheEntry entry)
     {
@@ -244,7 +330,7 @@ public sealed class CacheEngine : IDisposable
 
         if (_stampChecks.TryGetValue(session.VirtualPath, out var check))
             _stampChecks[session.VirtualPath] = check with { CheckedUtcTicks = DateTime.UtcNow.Ticks };
-        EnforceCapacity();
+        RequestEnforceCapacity();
         _log.Debug($"缓存填充完成：{session.VirtualPath}");
     }
 
@@ -368,13 +454,27 @@ public sealed class CacheEngine : IDisposable
         });
     }
 
+    /// <summary>清理过期的元数据缓存，避免长时间运行后只增不减。</summary>
+    private void PruneStampChecks()
+    {
+        var keepTicks = TimeSpan.FromSeconds(Math.Max(_options.ValidateTtlSeconds, 300)).Ticks;
+        var cutoff = DateTime.UtcNow.Ticks - keepTicks;
+        foreach (var pair in _stampChecks)
+        {
+            if (pair.Value.CheckedUtcTicks >= cutoff) continue;
+            // 按值删除：期间若有线程刚刷新了同一条记录，不会误删新值。
+            ((ICollection<KeyValuePair<string, StampCheck>>)_stampChecks).Remove(pair);
+        }
+    }
+
     private void Maintenance()
     {
         if (Volatile.Read(ref _disposed) != 0) return;
         try
         {
             _ssd.FlushDirty();
-            EnforceCapacity();
+            PruneStampChecks();
+            RequestEnforceCapacity();
             var snapshot = Snapshot();
             snapshot.Save(Path.Combine(_options.CacheDirectory, "stats.json"));
             OnStats?.Invoke(snapshot);
@@ -391,6 +491,10 @@ public sealed class CacheEngine : IDisposable
 
         try { _timer.Dispose(); } catch { /* ignore */ }
 
+        // 唤醒并等待后台淘汰线程退出；超时就不再等，避免退出被卡住。
+        try { _evictSignal.Set(); } catch { /* ignore */ }
+        try { _evictThread.Join(TimeSpan.FromSeconds(5)); } catch { /* ignore */ }
+
         lock (_fillLock)
         {
             foreach (var session in _fills.Values) session.Abandon();
@@ -400,5 +504,6 @@ public sealed class CacheEngine : IDisposable
         try { _ssd.FlushDirty(); } catch { /* ignore */ }
         try { Snapshot().Save(Path.Combine(_options.CacheDirectory, "stats.json")); } catch { /* ignore */ }
         try { _chunks.Dispose(); } catch { /* ignore */ }
+        try { _evictSignal.Dispose(); } catch { /* ignore */ }
     }
 }

@@ -187,7 +187,16 @@ public sealed class FillSession : ICachedReadHandle
         {
             var read = ReadBackend(offset, buffer.AsSpan(0, length));
             if (read < length) return false;
-            RandomAccess.Write(_stagingHandle, buffer.AsSpan(0, length), offset);
+            try
+            {
+                RandomAccess.Write(_stagingHandle, buffer.AsSpan(0, length), offset);
+            }
+            catch (IOException ex)
+            {
+                _stats.RecordWriteFailure();
+                _log.Warn($"写入缓存临时文件失败 {_virtualPath}（请检查缓存盘空间）：{ex.Message}");
+                throw;
+            }
             return true;
         }
         finally
@@ -268,7 +277,8 @@ public sealed class FillSession : ICachedReadHandle
         }
         catch (Exception ex)
         {
-            _log.Warn($"缓存提交失败 {_virtualPath}：{ex.Message}");
+            _stats.RecordWriteFailure();
+            _log.Warn($"缓存提交失败 {_virtualPath}（请检查缓存盘空间）：{ex.Message}");
             _failed = true;
             return;
         }

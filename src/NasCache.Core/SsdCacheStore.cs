@@ -8,13 +8,15 @@ namespace NasCache.Core;
 /// </summary>
 public sealed class SsdCacheStore
 {
-    private readonly CacheOptions _options;
     private readonly CacheStats _stats;
     private readonly Log _log;
     private readonly object _sync = new();
     private readonly Dictionary<string, CacheEntry> _byKey = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CacheEntry> _byPath = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>整文件 LRU 队列：头部最近访问，尾部最久未访问。与块缓存共用同一个上限，由 CacheEngine 统一淘汰。</summary>
+    private readonly LinkedList<CacheEntry> _lru = new();
     private long _totalBytes;
+    private int _writeFailureLogs;
 
     public string ObjectsDirectory { get; }
     public string TempDirectory { get; }
@@ -31,7 +33,6 @@ public sealed class SsdCacheStore
 
     public SsdCacheStore(CacheOptions options, CacheStats stats, Log log)
     {
-        _options = options;
         _stats = stats;
         _log = log;
         ObjectsDirectory = Path.Combine(options.CacheDirectory, "objects");
@@ -48,6 +49,7 @@ public sealed class SsdCacheStore
 
         var loaded = 0;
         var dropped = 0;
+        var loadedEntries = new List<CacheEntry>();
         foreach (var metaFile in SafeEnumerate(ObjectsDirectory, "*.json", SearchOption.AllDirectories))
         {
             try
@@ -76,6 +78,7 @@ public sealed class SsdCacheStore
                     _byPath[entry.VirtualPath] = entry;
                     _totalBytes += entry.Length;
                 }
+                loadedEntries.Add(entry);
                 loaded++;
             }
             catch (Exception ex)
@@ -86,8 +89,20 @@ public sealed class SsdCacheStore
             }
         }
 
+        // 重启后按持久化的最后访问时间恢复队列顺序，越旧的越靠队尾。
+        loadedEntries.Sort((a, b) => a.LastAccessUtcTicks.CompareTo(b.LastAccessUtcTicks));
+        lock (_sync)
+        {
+            foreach (var entry in loadedEntries)
+            {
+                entry.AccessSeq = AccessClock.FromTimestamp(entry.LastAccessUtcTicks);
+                var node = new LinkedListNode<CacheEntry>(entry);
+                _lru.AddFirst(node);
+                entry.LruNode = node;
+            }
+        }
+
         _log.Info($"SSD 缓存索引加载完成：{loaded} 个对象，{CacheStatsSnapshot.FormatSize(TotalBytes)}；清理无效项 {dropped} 个");
-        EvictToLimit();
     }
 
     public CacheEntry? Find(string virtualPath)
@@ -134,21 +149,23 @@ public sealed class SsdCacheStore
         {
             if (_byKey.TryGetValue(key, out replaced))
             {
-                _byKey.Remove(key);
-                if (_byPath.TryGetValue(replaced.VirtualPath, out var current) && ReferenceEquals(current, replaced))
-                    _byPath.Remove(replaced.VirtualPath);
-                _totalBytes -= replaced.Length;
+                RemoveLocked(replaced);
             }
 
+            var now = DateTime.UtcNow.Ticks;
+            entry.LastAccessUtcTicks = now;
+            entry.AccessSeq = AccessClock.Next();
             _byKey[key] = entry;
             _byPath[entry.VirtualPath] = entry;
             _totalBytes += entry.Length;
+            var node = new LinkedListNode<CacheEntry>(entry);
+            _lru.AddFirst(node);
+            entry.LruNode = node;
         }
 
         if (replaced != null) TryDelete(MetaPathFor(replaced.Key));
         WriteMeta(entry);
         _log.Debug($"已缓存 {virtualPath}（{CacheStatsSnapshot.FormatSize(stamp.Length)}）");
-        EvictToLimit();
         return entry;
     }
 
@@ -175,50 +192,74 @@ public sealed class SsdCacheStore
             _byPath.Remove(entry.VirtualPath);
         if (_byKey.TryGetValue(entry.Key, out var keyed) && ReferenceEquals(keyed, entry))
             _byKey.Remove(entry.Key);
+        if (entry.LruNode != null)
+        {
+            if (entry.LruNode.List == _lru) _lru.Remove(entry.LruNode);
+            entry.LruNode = null;
+        }
         _totalBytes -= entry.Length;
         if (_totalBytes < 0) _totalBytes = 0;
     }
 
-    /// <summary>按 LRU 淘汰到容量上限以内，返回淘汰数量。正在被读取的条目不会被淘汰。</summary>
-    public int EvictToLimit(long? limitOverride = null)
+    /// <summary>
+    /// 刷新条目的最近访问时间并移到队首。
+    /// <paramref name="countHit"/> 只在「打开命中」时累计 Hits，读取内容不改变 RAM 提升阈值。
+    /// </summary>
+    internal void Touch(CacheEntry entry, bool countHit)
     {
-        var limit = limitOverride ?? _options.SsdCacheSizeBytes;
-        if (limit == long.MaxValue) return 0;
-
-        var evicted = 0;
-        long evictedBytes = 0;
         lock (_sync)
         {
-            while (_totalBytes > limit)
+            if (!_byKey.TryGetValue(entry.Key, out var current) || !ReferenceEquals(current, entry)) return;
+            entry.LastAccessUtcTicks = DateTime.UtcNow.Ticks;
+            entry.AccessSeq = AccessClock.Next();
+            if (countHit) entry.Hits++;
+            entry.Dirty = true;
+            if (entry.LruNode != null && entry.LruNode.List == _lru)
             {
-                CacheEntry? victim = null;
-                foreach (var candidate in _byKey.Values)
-                {
-                    if (candidate.OpenCount > 0) continue;
-                    if (victim == null || candidate.LastAccessUtcTicks < victim.LastAccessUtcTicks) victim = candidate;
-                }
-
-                if (victim == null)
-                {
-                    _log.Warn($"SSD 缓存已超出上限（{CacheStatsSnapshot.FormatSize(_totalBytes)}），但所有条目均在使用中，暂停淘汰");
-                    break;
-                }
-
-                RemoveLocked(victim);
-                TryDelete(victim.BlobPath);
-                TryDelete(MetaPathFor(victim.Key));
-                evicted++;
-                evictedBytes += victim.Length;
+                _lru.Remove(entry.LruNode);
+                _lru.AddFirst(entry.LruNode);
             }
         }
+    }
 
-        if (evicted > 0)
+    /// <summary>队列中可被淘汰的最旧整文件（跳过正在被读取的条目），没有则返回 null。</summary>
+    internal long? OldestEvictableSeq
+    {
+        get
         {
-            _stats.RecordEviction(evictedBytes);
-            _log.Info($"缓存容量达到上限，已淘汰 {evicted} 个文件，释放 {CacheStatsSnapshot.FormatSize(evictedBytes)}");
+            lock (_sync)
+            {
+                for (var node = _lru.Last; node != null; node = node.Previous)
+                {
+                    if (node.Value.OpenCount == 0) return node.Value.AccessSeq;
+                }
+                return null;
+            }
+        }
+    }
+
+    /// <summary>淘汰队列尾部最久未访问且未被打开的整文件。返回 false 表示没有可淘汰项。</summary>
+    internal bool TryEvictOldest(out long evictedBytes)
+    {
+        evictedBytes = 0;
+        CacheEntry? victim = null;
+        lock (_sync)
+        {
+            for (var node = _lru.Last; node != null; node = node.Previous)
+            {
+                if (node.Value.OpenCount > 0) continue;
+                victim = node.Value;
+                break;
+            }
+
+            if (victim == null) return false;
+            RemoveLocked(victim);
+            evictedBytes = victim.Length;
         }
 
-        return evicted;
+        TryDelete(victim.BlobPath);
+        TryDelete(MetaPathFor(victim.Key));
+        return true;
     }
 
     public void FlushDirty()
@@ -248,7 +289,12 @@ public sealed class SsdCacheStore
         }
         catch (Exception ex)
         {
-            _log.Warn($"写入缓存元数据失败 {entry.VirtualPath}：{ex.Message}");
+            _stats.RecordWriteFailure();
+            var count = Interlocked.Increment(ref _writeFailureLogs);
+            if (count == 1 || count % 100 == 0)
+                _log.Warn($"写入缓存元数据失败 {entry.VirtualPath}（累计 {_stats.WriteFailures} 次，请检查缓存盘空间）：{ex.Message}");
+            else
+                _log.Debug($"写入缓存元数据失败 {entry.VirtualPath}：{ex.Message}");
         }
     }
 
@@ -260,6 +306,7 @@ public sealed class SsdCacheStore
             all = _byKey.Values.ToList();
             _byKey.Clear();
             _byPath.Clear();
+            _lru.Clear();
             _totalBytes = 0;
         }
 
