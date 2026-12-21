@@ -41,6 +41,26 @@ public sealed class MainForm : Form
     private readonly Label _lblTierHint = new();
     private readonly Panel _tierPanel = new();
 
+    // ---- 访问画像 ----
+    private readonly CheckBox _chkProfileEnabled = new();
+    private readonly Label _lblProfileInfo = new();
+    private readonly Label _lblProfileSummary = new();
+    private readonly ComboBox _cboProfileDim = new();
+    private readonly ComboBox _cboProfileTarget = new();
+    private readonly ListView _lstProfileFiles = new();
+    private readonly ListView _lstProfileBlocks = new();
+    private readonly Label _lblProfileBlocks = new();
+    private readonly ListBox _lstProfileTargets = new();
+    private readonly Button _btnProfileSaveFolder = new();
+    private readonly Button _btnProfileSaveProcess = new();
+    private TableLayoutPanel? _profileRoot;
+    private TabPage? _profilePage;
+    private TabControl? _tabs;
+    private int _profileTick;
+    private bool _profileRefreshing;
+    private string? _profileSelectedPath;
+    private ProfileDimension _lastProfileDim;
+
     // ---- 一致性 ----
     private readonly CheckBox _chkValidateOnOpen = new();
     private readonly NumericUpDown _numValidateTtl = new();
@@ -133,7 +153,7 @@ public sealed class MainForm : Form
     {
         Text = "NasCache - 多路径聚合缓存加速";
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(920, 780);
+        ClientSize = new Size(920, 940);
         MinimumSize = new Size(880, 720);
         Font = new Font("Microsoft YaHei UI", 9F);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -268,8 +288,500 @@ public sealed class MainForm : Form
         tabs.TabPages.Add(BuildCachePage());
         tabs.TabPages.Add(BuildConsistencyPage());
         tabs.TabPages.Add(BuildProgramPage());
+        tabs.TabPages.Add(BuildProfilePage());
+        _tabs = tabs;
         return tabs;
     }
+
+    // ================= Tab 五：访问画像 =================
+
+    private TabPage BuildProfilePage()
+    {
+        var page = new TabPage("访问画像") { Padding = new Padding(0), AutoScroll = true };
+        _profilePage = page;
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 6,
+            Padding = new Padding(10, 3, 10, 3),
+        };
+        _profileRoot = root;
+        root.SizeChanged += (_, _) => ResizeProfileSummary();
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 104F));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 78F));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
+
+        // 第 0 行：开关、状态、刷新、清空
+        var topBar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        _chkProfileEnabled.Text = "启用访问画像记录（重新挂载后生效）";
+        _chkProfileEnabled.AutoSize = true;
+        _chkProfileEnabled.Margin = new Padding(0, 5, 16, 0);
+        topBar.Controls.Add(_chkProfileEnabled);
+
+        _lblProfileInfo.AutoSize = true;
+        _lblProfileInfo.Margin = new Padding(0, 5, 16, 0);
+        _lblProfileInfo.Text = "画像：未加载";
+        topBar.Controls.Add(_lblProfileInfo);
+
+        var btnRefresh = new Button { Text = "刷新", Size = new Size(76, 27), Margin = new Padding(0, 0, 6, 0) };
+        btnRefresh.Click += (_, _) => RefreshProfileAll();
+        topBar.Controls.Add(btnRefresh);
+
+        var btnClear = new Button { Text = "清空全部画像", Size = new Size(110, 27), Margin = new Padding(0, 0, 6, 0) };
+        btnClear.Click += (_, _) => ClearAllProfileFromUi();
+        topBar.Controls.Add(btnClear);
+        root.Controls.Add(topBar, 0, 0);
+
+        // 第 1 行：维度与目标
+        var queryBar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        queryBar.Controls.Add(new Label { Text = "查看维度：", AutoSize = true, Margin = new Padding(0, 6, 2, 0) });
+        _cboProfileDim.DropDownStyle = ComboBoxStyle.DropDownList;
+        _cboProfileDim.Width = 100;
+        _cboProfileDim.Items.AddRange(new object[] { "整体", "按文件夹", "按进程" });
+        _cboProfileDim.SelectedIndex = 0;
+        _cboProfileDim.SelectedIndexChanged += (_, _) => UpdateProfileTargetChoices();
+        _cboProfileDim.Margin = new Padding(0, 2, 10, 0);
+        queryBar.Controls.Add(_cboProfileDim);
+
+        queryBar.Controls.Add(new Label { Text = "目标：", AutoSize = true, Margin = new Padding(0, 6, 2, 0) });
+        _cboProfileTarget.DropDownStyle = ComboBoxStyle.DropDown;
+        _cboProfileTarget.Width = 280;
+        _cboProfileTarget.Enabled = false;
+        _cboProfileTarget.Margin = new Padding(0, 2, 10, 0);
+        queryBar.Controls.Add(_cboProfileTarget);
+
+        var btnQuery = new Button { Text = "查询", Size = new Size(64, 27), Margin = new Padding(0, 0, 6, 0) };
+        btnQuery.Click += (_, _) => RunProfileQuery(silent: false);
+        queryBar.Controls.Add(btnQuery);
+
+        _btnProfileSaveFolder.Text = "保存为文件夹目标";
+        _btnProfileSaveFolder.Size = new Size(118, 27);
+        _btnProfileSaveFolder.Margin = new Padding(0, 0, 6, 0);
+        _btnProfileSaveFolder.Click += (_, _) => SaveCurrentProfileTarget(folder: true);
+        queryBar.Controls.Add(_btnProfileSaveFolder);
+
+        _btnProfileSaveProcess.Text = "保存为进程目标";
+        _btnProfileSaveProcess.Size = new Size(106, 27);
+        _btnProfileSaveProcess.Margin = new Padding(0, 0, 0, 0);
+        _btnProfileSaveProcess.Click += (_, _) => SaveCurrentProfileTarget(folder: false);
+        queryBar.Controls.Add(_btnProfileSaveProcess);
+        root.Controls.Add(queryBar, 0, 1);
+
+        // 第 2 行：汇总与块大小建议（只建议，不自动修改）
+        _lblProfileSummary.AutoSize = true;
+        _lblProfileSummary.Dock = DockStyle.Fill;
+        _lblProfileSummary.BorderStyle = BorderStyle.FixedSingle;
+        _lblProfileSummary.BackColor = Color.FromArgb(250, 250, 250);
+        _lblProfileSummary.Padding = new Padding(8, 4, 8, 4);
+        _lblProfileSummary.Text = "挂载并产生真实读取后，这里显示读取参数、块缓存利用率与块大小建议。";
+        _lblProfileSummary.Margin = new Padding(0, 2, 0, 6);
+        root.Controls.Add(_lblProfileSummary, 0, 2);
+
+        // 第 3 行：文件 Top
+        _lstProfileFiles.Dock = DockStyle.Fill;
+        _lstProfileFiles.View = View.Details;
+        _lstProfileFiles.FullRowSelect = true;
+        _lstProfileFiles.GridLines = true;
+        _lstProfileFiles.HideSelection = false;
+        _lstProfileFiles.MultiSelect = false;
+        _lstProfileFiles.Columns.Add("热度", 70, HorizontalAlignment.Right);
+        _lstProfileFiles.Columns.Add("路径", 270);
+        _lstProfileFiles.Columns.Add("打开", 56, HorizontalAlignment.Right);
+        _lstProfileFiles.Columns.Add("读取次数", 72, HorizontalAlignment.Right);
+        _lstProfileFiles.Columns.Add("读取量", 80, HorizontalAlignment.Right);
+        _lstProfileFiles.Columns.Add("平均利用率", 84, HorizontalAlignment.Right);
+        _lstProfileFiles.Columns.Add("块数", 56, HorizontalAlignment.Right);
+        _lstProfileFiles.Columns.Add("最后读取", 130);
+        _lstProfileFiles.SelectedIndexChanged += (_, _) => LoadSelectedProfileBlocks();
+        root.Controls.Add(_lstProfileFiles, 0, 3);
+
+        // 第 4 行：热块
+        var blockPanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = new Padding(0, 4, 0, 0),
+        };
+        blockPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        blockPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        blockPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        _lblProfileBlocks.AutoSize = true;
+        _lblProfileBlocks.Text = "热块列表：在上方选择一个文件后显示最热的前 200 个块。";
+        blockPanel.Controls.Add(_lblProfileBlocks, 0, 0);
+
+        _lstProfileBlocks.Dock = DockStyle.Fill;
+        _lstProfileBlocks.View = View.Details;
+        _lstProfileBlocks.FullRowSelect = true;
+        _lstProfileBlocks.GridLines = true;
+        _lstProfileBlocks.HideSelection = false;
+        _lstProfileBlocks.Columns.Add("块号", 60, HorizontalAlignment.Right);
+        _lstProfileBlocks.Columns.Add("偏移", 100, HorizontalAlignment.Right);
+        _lstProfileBlocks.Columns.Add("块大小", 80, HorizontalAlignment.Right);
+        _lstProfileBlocks.Columns.Add("热度", 66, HorizontalAlignment.Right);
+        _lstProfileBlocks.Columns.Add("读取次数", 72, HorizontalAlignment.Right);
+        _lstProfileBlocks.Columns.Add("利用率", 66, HorizontalAlignment.Right);
+        _lstProfileBlocks.Columns.Add("有效覆盖", 84, HorizontalAlignment.Right);
+        _lstProfileBlocks.Columns.Add("最后读取", 140);
+        blockPanel.Controls.Add(_lstProfileBlocks, 0, 1);
+        root.Controls.Add(blockPanel, 0, 4);
+
+        // 第 5 行：已保存的目标（0.4.0 只保存与显示；每目标的独立块大小为预留位）
+        var targetPanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = new Padding(0, 4, 0, 0),
+        };
+        targetPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        targetPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        targetPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        targetPanel.Controls.Add(new Label
+        {
+            AutoSize = true,
+            Text = "已保存的画像目标（供后续预热与独立块大小设置使用；本版不自动生效）：",
+        }, 0, 0);
+        _lstProfileTargets.Dock = DockStyle.Fill;
+        _lstProfileTargets.IntegralHeight = false;
+        targetPanel.Controls.Add(_lstProfileTargets, 0, 1);
+        root.Controls.Add(targetPanel, 0, 5);
+
+        page.Controls.Add(root);
+        return page;
+    }
+
+    private void ResizeProfileSummary()
+    {
+        if (_profileRoot == null) return;
+        var width = Math.Max(240, _profileRoot.ClientSize.Width - 22);
+        if (_lblProfileSummary.MaximumSize.Width == width) return;
+        _lblProfileSummary.MaximumSize = new Size(width, 0);
+    }
+
+    private void SetProfileSummary(string text)
+    {
+        ResizeProfileSummary();
+        _lblProfileSummary.Text = text;
+    }
+
+    private ProfileRecorder? ActiveProfile => _router?.Profile;
+
+    private ProfileDimension CurrentProfileDimension => _cboProfileDim.SelectedIndex switch
+    {
+        1 => ProfileDimension.Folder,
+        2 => ProfileDimension.Process,
+        _ => ProfileDimension.Overall,
+    };
+
+    private void RefreshProfileTargetsList()
+    {
+        _lstProfileTargets.Items.Clear();
+        foreach (var target in _options.Profile.Targets)
+        {
+            var kind = target.IsProcess ? "进程" : "文件夹";
+            var block = target.BlockSizeKb is { } kb ? $"{kb} KB" : "跟随全局";
+            _lstProfileTargets.Items.Add($"[{kind}] {target.Name}  →  {target.Target}  （{(target.Enabled ? "启用" : "停用")}，块大小 {block}）");
+        }
+        if (_lstProfileTargets.Items.Count == 0)
+            _lstProfileTargets.Items.Add("（尚未保存任何目标）");
+    }
+
+    private void UpdateProfileTargetChoices()
+    {
+        var dim = CurrentProfileDimension;
+        _cboProfileTarget.Items.Clear();
+        var profile = ActiveProfile;
+        if (dim == ProfileDimension.Overall || profile == null)
+        {
+            _cboProfileTarget.Enabled = false;
+            _btnProfileSaveFolder.Enabled = false;
+            _btnProfileSaveProcess.Enabled = false;
+            return;
+        }
+
+        _cboProfileTarget.Enabled = true;
+        var dimChanged = _lastProfileDim != dim;
+        _lastProfileDim = dim;
+        var targetText = (_cboProfileTarget.Text ?? string.Empty).Trim();
+        var resetTarget = dimChanged || targetText.Length == 0;
+        if (dim == ProfileDimension.Folder)
+        {
+            foreach (var folder in profile.ListFolders(300)) _cboProfileTarget.Items.Add(folder.Path);
+            if (resetTarget && _cboProfileTarget.Items.Count > 0) _cboProfileTarget.Text = _cboProfileTarget.Items[0]?.ToString() ?? "\\";
+        }
+        else
+        {
+            foreach (var proc in profile.ListProcesses().Take(300)) _cboProfileTarget.Items.Add(proc.Name);
+            if (resetTarget && _cboProfileTarget.Items.Count > 0) _cboProfileTarget.Text = _cboProfileTarget.Items[0]?.ToString() ?? "";
+        }
+
+        _btnProfileSaveFolder.Enabled = dim == ProfileDimension.Folder;
+        _btnProfileSaveProcess.Enabled = dim == ProfileDimension.Process;
+    }
+
+    private void RefreshProfileAll()
+    {
+        RefreshProfileTargetsList();
+        UpdateProfileTargetChoices();
+        RefreshProfileOverview();
+        RunProfileQuery(silent: true);
+    }
+
+    private void RefreshProfileOverview()
+    {
+        var profile = ActiveProfile;
+        if (profile == null)
+        {
+            _lblProfileInfo.Text = _chkProfileEnabled.Checked
+                ? "画像：挂载后加载"
+                : "画像：未启用（重新挂载后生效）";
+            return;
+        }
+
+        var overview = profile.GetOverview();
+        _lblProfileInfo.Text = $"画像：{(overview.Enabled ? "记录中" : "已关闭")} ｜ 占用 {CacheStatsSnapshot.FormatSize(overview.FileBytes)}" +
+                               $" ｜ 文件 {overview.Files} ｜ 块 {overview.Blocks} ｜ 进程 {overview.Processes}";
+    }
+
+    private void RunProfileQuery(bool silent)
+    {
+        if (_profileRefreshing) return;
+        var profile = ActiveProfile;
+        if (profile == null)
+        {
+            if (!silent)
+                MessageBox.Show(this, "请先挂载虚拟盘，访问画像在挂载后加载。", "访问画像", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        _profileRefreshing = true;
+        try
+        {
+            var dim = CurrentProfileDimension;
+            var target = dim == ProfileDimension.Overall ? string.Empty : (_cboProfileTarget.Text ?? string.Empty).Trim();
+            if (dim != ProfileDimension.Overall && target.Length == 0)
+            {
+                SetProfileSummary(dim == ProfileDimension.Folder
+                    ? "请选择或输入一个文件夹路径（如 \\SteamLibrary\\SomeGame），再点击查询。"
+                    : "请选择一个已记录的进程名（如 game.exe），再点击查询。");
+                _lstProfileFiles.Items.Clear();
+                _lstProfileBlocks.Items.Clear();
+                _lblProfileBlocks.Text = "热块列表：在上方选择一个文件后显示最热的前 200 个块。";
+                return;
+            }
+
+            var view = profile.Query(dim, dim == ProfileDimension.Overall ? null : target, 100);
+            var util = view.Utilization;
+            var advice = view.Advice;
+            var dist = util.UtilizationDistribution;
+            var label = dim switch
+            {
+                ProfileDimension.Folder => $"文件夹 {view.Target}",
+                ProfileDimension.Process => $"进程 {view.Target}",
+                _ => "整体",
+            };
+
+            var text = $"{label} ｜ 文件 {view.MatchingFiles}/{view.TotalFiles} ｜ 块 {view.MatchingBlocks}" +
+                       $" ｜ 打开 {view.OpenCount} ｜ 读取 {view.ReadOps} 次 / {CacheStatsSnapshot.FormatSize(view.ReadBytes)}\r\n" +
+                       $"全局块大小 {advice.CurrentBlockSizeKb} KB ｜ 加权利用率 {util.WeightedUtilization:P1}" +
+                       $"（样本 {util.SampleBlocks} 块 / {CacheStatsSnapshot.FormatSize(util.SampleBytes)}，有效覆盖 {CacheStatsSnapshot.FormatSize(util.UsefulBytes)}）" +
+                       $" ｜ 分布 <25%:{dist[0]} 25~50%:{dist[1]} 50~80%:{dist[2]} ≥80%:{dist[3]}\r\n" +
+                       $"常见请求 {CacheStatsSnapshot.FormatSize(advice.CommonRequestBytes)} ｜ 平均请求 {CacheStatsSnapshot.FormatSize(util.AverageRequestBytes)}" +
+                       $" ｜ 顺序 {util.SequentialOps} / 随机 {util.RandomOps}" +
+                       $" ｜ 最后读取 {BlockSizeAdvisor.FormatTime(view.LastReadSec)}\r\n" +
+                       $"建议：{advice.Message}";
+            if (advice.SuggestedBlockSizeKb is { } suggested)
+                text += $"；推荐块大小 {suggested} KB，可在「缓存策略」页手动调整";
+            SetProfileSummary(text);
+
+            _profileSelectedPath = _lstProfileFiles.SelectedItems.Count > 0
+                ? _lstProfileFiles.SelectedItems[0].Tag as string
+                : null;
+            _lstProfileFiles.BeginUpdate();
+            _lstProfileFiles.Items.Clear();
+            foreach (var row in view.TopFiles)
+            {
+                var item = new ListViewItem(row.Heat.ToString("0.##"));
+                item.SubItems.Add(row.Path);
+                item.SubItems.Add(row.OpenCount.ToString());
+                item.SubItems.Add(row.ReadOps.ToString());
+                item.SubItems.Add(CacheStatsSnapshot.FormatSize(row.ReadBytes));
+                item.SubItems.Add(row.AvgUtilization.ToString("P0"));
+                item.SubItems.Add(row.BlockCount.ToString());
+                item.SubItems.Add(BlockSizeAdvisor.FormatTime(row.LastReadSec));
+                item.Tag = row.Path;
+                _lstProfileFiles.Items.Add(item);
+            }
+            _lstProfileFiles.EndUpdate();
+
+            if (_profileSelectedPath != null)
+            {
+                foreach (ListViewItem item in _lstProfileFiles.Items)
+                {
+                    if (item.Tag is string path && string.Equals(path, _profileSelectedPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        item.Selected = true;
+                        item.EnsureVisible();
+                        break;
+                    }
+                }
+            }
+            else if (_lstProfileFiles.Items.Count > 0)
+            {
+                _lstProfileFiles.Items[0].Selected = true;
+            }
+            else
+            {
+                _lstProfileBlocks.Items.Clear();
+                _lblProfileBlocks.Text = "热块列表：没有匹配的文件记录。";
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!silent) MessageBox.Show(this, "查询访问画像失败：" + ex.Message, "访问画像", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _profileRefreshing = false;
+        }
+    }
+
+    private void LoadSelectedProfileBlocks()
+    {
+        if (_profileRefreshing) return;
+        var profile = ActiveProfile;
+        if (profile == null || _lstProfileFiles.SelectedItems.Count == 0) return;
+        if (_lstProfileFiles.SelectedItems[0].Tag is not string path) return;
+
+        try
+        {
+            var rows = profile.GetBlockRows(path, 200);
+            _lblProfileBlocks.Text = $"热块列表：{path}（最热 {rows.Count} 块，按热度排序）";
+            _lstProfileBlocks.BeginUpdate();
+            _lstProfileBlocks.Items.Clear();
+            foreach (var block in rows)
+            {
+                var item = new ListViewItem(block.Index.ToString());
+                item.SubItems.Add(block.Offset.ToString());
+                item.SubItems.Add(CacheStatsSnapshot.FormatSize(block.BlockSizeBytes));
+                item.SubItems.Add(block.Heat.ToString("0.##"));
+                item.SubItems.Add(block.ReadOps.ToString());
+                item.SubItems.Add(block.Utilization.ToString("P0"));
+                item.SubItems.Add(CacheStatsSnapshot.FormatSize(block.UsefulBytes));
+                item.SubItems.Add(BlockSizeAdvisor.FormatTime(block.LastReadSec));
+                _lstProfileBlocks.Items.Add(item);
+            }
+            _lstProfileBlocks.EndUpdate();
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"读取热块失败：{ex.Message}");
+        }
+    }
+
+    private void SaveCurrentProfileTarget(bool folder)
+    {
+        var dim = CurrentProfileDimension;
+        if (folder && dim != ProfileDimension.Folder) return;
+        if (!folder && dim != ProfileDimension.Process) return;
+        var raw = _cboProfileTarget.Text.Trim();
+        if (raw.Length == 0)
+        {
+            MessageBox.Show(this, "请先选择或输入目标。", "访问画像", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var target = new ProfileTarget
+        {
+            Kind = folder ? "folder" : "process",
+            Target = raw,
+            Name = folder ? ProfileRecorder.NormalizeFolderTarget(raw) : raw,
+            Enabled = true,
+        };
+        target.Normalize();
+
+        var list = _options.Profile.Targets;
+        if (list.Any(t => t.IsProcess == target.IsProcess &&
+                          string.Equals(t.Target, target.Target, StringComparison.OrdinalIgnoreCase)))
+        {
+            MessageBox.Show(this, "该目标已经保存过了。", "访问画像", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        list.Add(target);
+        _pool.Cache.Profile.Targets = list;
+        SavePool();
+        RefreshProfileTargetsList();
+        RefreshDirtyUi();
+        AppendLog($"已保存画像目标：{(folder ? "文件夹" : "进程")} {target.Target}（0.4.0 仅保存，供后续预热与独立块大小使用）");
+    }
+
+    private void ClearAllProfileFromUi()
+    {
+        var confirm = MessageBox.Show(this,
+            "确定要清空全部访问画像吗？\r\n\r\n包括所有文件/块的历史读取统计、块利用率与进程归属，清空后无法恢复。\r\n（不会影响缓存数据本身）",
+            "清空访问画像", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+        if (confirm != DialogResult.Yes) return;
+
+        try
+        {
+            var profile = ActiveProfile;
+            if (profile != null)
+            {
+                profile.ClearAll();
+            }
+            else
+            {
+                var dir = Path.Combine(NormalizeCacheDirForProfile(), "profiles", "v1");
+                using var log = new Log(null, LogLevel.Error, false);
+                using var temp = new ProfileRecorder(_options.Profile, dir, log, _options.BlockSizeKb);
+                temp.ClearAll();
+            }
+            _profileSelectedPath = null;
+            _lstProfileFiles.Items.Clear();
+            _lstProfileBlocks.Items.Clear();
+            SetProfileSummary("访问画像已清空。");
+            RefreshProfileOverview();
+            AppendLog("访问画像已清空。");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "清空访问画像失败：" + ex.Message, "访问画像", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private string NormalizeCacheDirForProfile()
+    {
+        var dir = string.IsNullOrWhiteSpace(_options.CacheDirectory)
+            ? Path.Combine(DataDirectory, "cache")
+            : _options.CacheDirectory.Trim();
+        try { return Path.GetFullPath(dir); } catch { return dir; }
+    }
+
+    private bool IsProfileTabActive => _profilePage != null && _tabs?.SelectedTab == _profilePage;
 
     private GroupBox BuildLogGroup()
     {
@@ -1545,6 +2057,8 @@ public sealed class MainForm : Form
                 (int)_numStatsInterval.Minimum, (int)_numStatsInterval.Maximum);
 
             _cboPlacement.SelectedIndex = _pool.Placement == PlacementPolicy.MostFree ? 1 : 0;
+            _chkProfileEnabled.Checked = options.Profile.Enabled;
+            RefreshProfileTargetsList();
 
             UpdateRatioHint();
             UpdateTierHint();
@@ -1617,6 +2131,7 @@ public sealed class MainForm : Form
         options.LogLevel = _cboLogLevel.Text;
         options.LogFile = string.IsNullOrWhiteSpace(_txtLogFile.Text) ? null : _txtLogFile.Text.Trim();
         options.StatsIntervalSeconds = (int)_numStatsInterval.Value;
+        options.Profile.Enabled = _chkProfileEnabled.Checked;
         options.Normalize();
 
         var pool = new PoolOptions
@@ -2094,6 +2609,16 @@ public sealed class MainForm : Form
     private void OnTick()
     {
         UpdateStatus();
+        if (IsProfileTabActive && ++_profileTick >= 5)
+        {
+            _profileTick = 0;
+            try
+            {
+                RefreshProfileOverview();
+                RunProfileQuery(silent: true);
+            }
+            catch { /* 画像刷新不影响主界面 */ }
+        }
         var stats = Aggregate();
         if (stats != null)
         {

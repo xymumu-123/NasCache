@@ -71,6 +71,9 @@ public sealed class CacheOptions
     /// <summary>统计信息落盘/控制台刷新间隔秒数。</summary>
     public int StatsIntervalSeconds { get; set; } = 10;
 
+    /// <summary>访问画像（0.4.0：统一采集、三维查看与块大小建议，不参与淘汰/预热）。</summary>
+    public ProfileOptions Profile { get; set; } = new();
+
     [JsonIgnore]
     public long SsdCacheSizeBytes => SsdCacheSizeGb <= 0 ? long.MaxValue : (long)(SsdCacheSizeGb * 1024d * 1024d * 1024d);
 
@@ -131,6 +134,8 @@ public sealed class CacheOptions
         if (BackendReadConcurrency <= 0) BackendReadConcurrency = 4;
         if (ValidateTtlSeconds < 0) ValidateTtlSeconds = 0;
         if (StatsIntervalSeconds < 1) StatsIntervalSeconds = 10;
+        Profile ??= new ProfileOptions();
+        Profile.Normalize();
     }
 
     public static string NormalizeMountPoint(string? mountPoint)

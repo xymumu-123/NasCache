@@ -16,6 +16,8 @@ public sealed class ChunkedReadHandle : ICachedReadHandle
     private readonly Log _log;
     private readonly ChunkCacheStore _store;
     private readonly int _chunkSize;
+    private readonly ProfileRecorder? _profile;
+    private readonly string? _processName;
     private readonly object _gate = new();
 
     private SafeFileHandle? _backend;
@@ -29,7 +31,9 @@ public sealed class ChunkedReadHandle : ICachedReadHandle
         CacheOptions options,
         CacheStats stats,
         Log log,
-        ChunkCacheStore store)
+        ChunkCacheStore store,
+        ProfileRecorder? profile = null,
+        string? processName = null)
     {
         _virtualPath = virtualPath;
         _backendPath = backendPath;
@@ -38,6 +42,8 @@ public sealed class ChunkedReadHandle : ICachedReadHandle
         _log = log;
         _store = store;
         _chunkSize = options.BlockSizeBytes;
+        _profile = profile;
+        _processName = processName;
     }
 
     public long Length => _stamp.Length;
@@ -67,14 +73,17 @@ public sealed class ChunkedReadHandle : ICachedReadHandle
             if (hit == ChunkReadResult.Ram)
             {
                 _stats.RecordRead(piece, CacheTier.Ram);
+                RecordBlockAccess(index, inChunk, piece);
             }
             else if (hit == ChunkReadResult.Ssd)
             {
                 _stats.RecordRead(piece, CacheTier.Ssd);
+                RecordBlockAccess(index, inChunk, piece);
             }
             else if (!sequential && repeated && FetchAndCache(index, destination, inChunk))
             {
                 _stats.RecordRead(piece, CacheTier.Bypass);
+                RecordBlockAccess(index, inChunk, piece);
             }
             else
             {
@@ -86,6 +95,22 @@ public sealed class ChunkedReadHandle : ICachedReadHandle
         }
 
         return done;
+    }
+
+    /// <summary>只记录进入块缓存维度（命中或准入）的块；读取路径外不落盘。</summary>
+    private void RecordBlockAccess(int index, int offsetInBlock, int bytes)
+    {
+        var profile = _profile;
+        if (profile == null || !profile.Enabled) return;
+        try
+        {
+            profile.RecordBlockRead(_virtualPath, _processName, _stamp.Length, _stamp.LastWriteUtcTicks,
+                index, _chunkSize, offsetInBlock, bytes);
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"访问画像记录异常：{ex.Message}");
+        }
     }
 
     /// <summary>记录访问顺序：紧接上一次读取末尾的算顺序读，不参与缓存准入。</summary>

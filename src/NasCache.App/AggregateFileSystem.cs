@@ -44,9 +44,18 @@ public sealed class AggregateFileSystem : IDokanOperations
 
     private sealed class ReadContext : OpenContext
     {
-        public ReadContext(ICachedReadHandle handle) => Handle = handle;
+        public ReadContext(ICachedReadHandle handle, string relativePath)
+        {
+            Handle = handle;
+            RelativePath = relativePath;
+        }
 
         public ICachedReadHandle Handle { get; }
+        public string RelativePath { get; }
+        public long LastEnd { get; set; } = -1;
+        public bool CountedOpen { get; set; }
+        public bool ProcessResolved { get; set; }
+        public string? ProcessName { get; set; }
 
         protected override void DisposeCore()
         {
@@ -117,7 +126,13 @@ public sealed class AggregateFileSystem : IDokanOperations
                 return NtStatus.Success;
             }
 
-            info.Context = new ReadContext(_router.OpenRead(rel));
+            var profile = _router.Profile;
+            var processName = profile is { Enabled: true } ? profile.ResolveProcess(info.ProcessId) : null;
+            info.Context = new ReadContext(_router.OpenRead(rel, processName), rel)
+            {
+                ProcessName = processName,
+                ProcessResolved = true,
+            };
             return NtStatus.Success;
         }
         catch (PoolException ex)
@@ -195,6 +210,7 @@ public sealed class AggregateFileSystem : IDokanOperations
             {
                 case ReadContext read:
                     bytesRead = read.Handle.Read(offset, buffer, buffer.Length);
+                    if (bytesRead > 0) RecordProfileRead(read, info.ProcessId, offset, bytesRead);
                     return NtStatus.Success;
 
                 case WriteContext write:
@@ -214,6 +230,32 @@ public sealed class AggregateFileSystem : IDokanOperations
         {
             _log.Debug($"读取失败 {fileName} offset={offset}：{ex.Message}");
             return Map(ex);
+        }
+    }
+
+    /// <summary>把一次真实的文件读取记入访问画像（预热/校验/索引扫描不经过这里）。</summary>
+    private void RecordProfileRead(ReadContext context, int processId, long offset, int bytes)
+    {
+        var profile = _router.Profile;
+        if (profile == null || !profile.Enabled) return;
+        try
+        {
+            if (!context.ProcessResolved)
+            {
+                context.ProcessName = profile.ResolveProcess(processId);
+                context.ProcessResolved = true;
+            }
+
+            var sequential = context.LastEnd == offset;
+            context.LastEnd = offset + bytes;
+            var stamp = context.Handle.Stamp;
+            profile.RecordFileRead(context.RelativePath, context.ProcessName, stamp.Length, stamp.LastWriteUtcTicks,
+                offset, bytes, sequential, firstReadOnHandle: !context.CountedOpen);
+            context.CountedOpen = true;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"访问画像记录异常：{ex.Message}");
         }
     }
 

@@ -153,7 +153,7 @@ public sealed class CacheEngine : IDisposable
     /// <summary>
     /// 打开一个只读句柄。命中返回本地数据；未命中从后端读取并同时填充缓存。
     /// </summary>
-    public ICachedReadHandle OpenRead(string virtualPath, string backendPath)
+    public ICachedReadHandle OpenRead(string virtualPath, string backendPath, ProfileRecorder? profile = null, string? processName = null)
     {
         var entry = _ssd.Find(virtualPath);
         if (entry != null)
@@ -253,7 +253,7 @@ public sealed class CacheEngine : IDisposable
             _log.Debug(hasChunks
                 ? $"大文件使用块缓存：{virtualPath}（已缓存 {info!.Value.ChunkCount} 块）"
                 : $"大文件默认直接走后端，重复随机访问的块才会缓存：{virtualPath}（{CacheStatsSnapshot.FormatSize(fresh.Length)}）");
-            return new ChunkedReadHandle(virtualPath, backendPath, fresh, _options, _stats, _log, _chunks);
+            return new ChunkedReadHandle(virtualPath, backendPath, fresh, _options, _stats, _log, _chunks, profile, processName);
         }
 
         _stats.RecordOpen(false);

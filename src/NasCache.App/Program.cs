@@ -8,17 +8,18 @@ namespace NasCache.App;
 internal static class Program
 {
     private const string ProductName = "NasCache";
-    private const string ProductVersion = "v0.3.3";
+    private const string ProductVersion = "v0.4.0";
     private const string DefaultConfigName = "nascache.json";
 
     private static readonly HashSet<string> Commands = new(StringComparer.OrdinalIgnoreCase)
     {
-        "mount", "status", "warm", "purge", "bench", "init", "rebuild", "prune", "help", "version",
+        "mount", "status", "warm", "purge", "bench", "init", "rebuild", "prune", "profile", "help", "version",
     };
 
     private static readonly HashSet<string> FlagOptions = new(StringComparer.OrdinalIgnoreCase)
     {
         "readonly", "no-ram", "no-prefetch", "no-validate", "quiet", "help", "apply", "dry-run",
+        "all", "advise", "yes",
     };
 
     public static int Main(string[] args)
@@ -46,6 +47,7 @@ internal static class Program
                 "bench" => Bench(cli),
                 "rebuild" => Rebuild(cli),
                 "prune" => Prune(cli),
+                "profile" => Profile(cli),
                 _ => Mount(cli),
             };
         }
@@ -449,6 +451,185 @@ internal static class Program
         return 0;
     }
 
+    /// <summary>访问画像：查看整体/文件夹/进程、块大小建议、清空（不含导出导入，导出导入属于 0.4.1）。</summary>
+    private static int Profile(CliArgs cli)
+    {
+        var action = (cli.Positional.FirstOrDefault() ?? "list").ToLowerInvariant();
+        var pool = ResolvePool(cli, out _, createIfMissing: false);
+        using var log = CreateLog(pool.Cache, echoToConsole: false);
+        var directory = Path.Combine(pool.CacheRoot, "profiles", "v1");
+        var options = pool.Cache.Profile;
+
+        if (action is "help" or "-h" or "/?")
+        {
+            PrintProfileHelp();
+            return 0;
+        }
+
+        using var recorder = new ProfileRecorder(options, directory, log, pool.Cache.BlockSizeKb);
+        recorder.Initialize();
+
+        switch (action)
+        {
+            case "list":
+                return ProfileList(recorder);
+
+            case "folder":
+            {
+                var target = cli.Positional.Skip(1).FirstOrDefault() ?? "\\";
+                var top = Math.Max(1, ParseInt(cli.Get("top"), 20));
+                var view = recorder.Query(ProfileDimension.Folder, target, top);
+                PrintProfileView(view, top);
+                return 0;
+            }
+
+            case "process":
+            {
+                if (cli.Positional.Count < 2)
+                {
+                    Console.Error.WriteLine("用法：nascache profile process <exe名> [--top N]");
+                    return 2;
+                }
+                var target = cli.Positional[1];
+                var top = Math.Max(1, ParseInt(cli.Get("top"), 20));
+                var view = recorder.Query(ProfileDimension.Process, target, top);
+                if (view.MatchingFiles == 0 && view.ReadOps == 0)
+                {
+                    Console.Error.WriteLine($"画像中没有进程 {target} 的读取记录。");
+                    return 2;
+                }
+                PrintProfileView(view, top);
+                return 0;
+            }
+
+            case "advise":
+            {
+                ProfileDimensionView view;
+                if (cli.Get("process") is { Length: > 0 } proc)
+                    view = recorder.Query(ProfileDimension.Process, proc, 1);
+                else if (cli.Get("folder") is { Length: > 0 } folder)
+                    view = recorder.Query(ProfileDimension.Folder, folder, 1);
+                else
+                    view = recorder.Query(ProfileDimension.Overall, null, 1);
+                PrintProfileAdvice(view);
+                return 0;
+            }
+
+            case "clear":
+            {
+                if (!cli.Has("yes"))
+                {
+                    Console.Error.WriteLine("清空画像需要加 --yes 确认。");
+                    return 2;
+                }
+
+                if (cli.Has("all"))
+                {
+                    recorder.ClearAll();
+                    Console.WriteLine("已清空全部访问画像。");
+                    return 0;
+                }
+
+                if (cli.Get("folder") is { Length: > 0 } folder)
+                {
+                    var removed = recorder.ClearFolder(folder);
+                    Console.WriteLine($"已清理文件夹 {folder} 下的画像：{removed} 个文件记录。");
+                    return 0;
+                }
+
+                if (cli.Get("process") is { Length: > 0 } proc)
+                {
+                    var affected = recorder.ClearProcess(proc);
+                    Console.WriteLine($"已清理进程 {proc} 的画像归属：涉及 {affected} 个文件记录。");
+                    return 0;
+                }
+
+                Console.Error.WriteLine("请指定 --all、--folder=<路径> 或 --process=<exe名>。");
+                return 2;
+            }
+
+            default:
+                Console.Error.WriteLine($"未知的 profile 子命令：{action}");
+                PrintProfileHelp();
+                return 2;
+        }
+    }
+
+    private static int ProfileList(ProfileRecorder recorder)
+    {
+        var overview = recorder.GetOverview();
+        Console.WriteLine($"访问画像（{(overview.Enabled ? "采集开启" : "采集关闭")}）：{recorder.FilePath}");
+        Console.WriteLine($"占用 {CacheStatsSnapshot.FormatSize(overview.FileBytes)} | 文件 {overview.Files} | 块 {overview.Blocks} | 进程 {overview.Processes}");
+        Console.WriteLine($"累计读取 {CacheStatsSnapshot.FormatSize(overview.ReadBytes)} / {overview.ReadOps} 次");
+
+        var processes = recorder.ListProcesses();
+        if (processes.Count > 0)
+        {
+            Console.WriteLine();
+            Console.WriteLine("进程 Top（按热度）：");
+            Console.WriteLine($"  {"进程",-28} {"读取",12} {"读取量",10} {"文件",6} {"块",8} {"最后读取",-19}");
+            foreach (var p in processes.Take(15))
+            {
+                Console.WriteLine($"  {Trim(p.Name, 28),-28} {p.ReadOps,12} {CacheStatsSnapshot.FormatSize(p.ReadBytes),10} {p.Files,6} {p.Blocks,8} {BlockSizeAdvisor.FormatTime(p.LastSec),-19}");
+            }
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"整体：{recorder.Query(ProfileDimension.Overall, null, 1).Advice.Message}");
+        return 0;
+    }
+
+    private static void PrintProfileView(ProfileDimensionView view, int top)
+    {
+        var label = view.Dimension switch
+        {
+            ProfileDimension.Folder => $"文件夹 {view.Target}",
+            ProfileDimension.Process => $"进程 {view.Target}",
+            _ => "整体",
+        };
+
+        Console.WriteLine($"== 访问画像 · {label} ==");
+        Console.WriteLine($"匹配文件 {view.MatchingFiles}/{view.TotalFiles} 个，块 {view.MatchingBlocks} 个");
+        Console.WriteLine($"打开 {view.OpenCount} 次 | 读取 {view.ReadOps} 次 / {CacheStatsSnapshot.FormatSize(view.ReadBytes)} | 最后读取 {BlockSizeAdvisor.FormatTime(view.LastReadSec)}");
+        Console.WriteLine($"顺序读 {view.Utilization.SequentialOps} 次 / 随机读 {view.Utilization.RandomOps} 次 | 平均请求 {CacheStatsSnapshot.FormatSize(view.Utilization.AverageRequestBytes)}");
+        PrintProfileAdvice(view);
+
+        if (view.TopFiles.Count == 0) return;
+        Console.WriteLine();
+        Console.WriteLine($"文件 Top {Math.Min(top, view.TopFiles.Count)}（按热度）：");
+        Console.WriteLine($"  {"热度",8} {"打开",6} {"读取",8} {"读取量",10} {"平均利用率",8} {"最后读取",-19} 路径");
+        foreach (var f in view.TopFiles)
+        {
+            Console.WriteLine($"  {f.Heat,8:0.##} {f.OpenCount,6} {f.ReadOps,8} {CacheStatsSnapshot.FormatSize(f.ReadBytes),10} {f.AvgUtilization,8:P0} {BlockSizeAdvisor.FormatTime(f.LastReadSec),-19} {f.Path}");
+        }
+    }
+
+    private static void PrintProfileAdvice(ProfileDimensionView view)
+    {
+        var util = view.Utilization;
+        var advice = view.Advice;
+        var dist = util.UtilizationDistribution;
+        Console.WriteLine($"块缓存利用率：加权 {util.WeightedUtilization:P1}（样本 {util.SampleBlocks} 块 / {CacheStatsSnapshot.FormatSize(util.SampleBytes)}，有效覆盖 {CacheStatsSnapshot.FormatSize(util.UsefulBytes)}）" +
+                          $" | 分布 <25%:{dist[0]} 25~50%:{dist[1]} 50~80%:{dist[2]} ≥80%:{dist[3]}");
+        Console.WriteLine($"当前全局块大小 {advice.CurrentBlockSizeKb} KB | 建议：{advice.Message}");
+        if (advice.SuggestedBlockSizeKb is { } suggested)
+            Console.WriteLine($"-> 推荐块大小：{suggested} KB（0.4.0 只建议，不自动修改；可在界面或配置中手动调整）");
+    }
+
+    private static string Trim(string text, int max) => text.Length <= max ? text : text[..(max - 1)] + "…";
+
+    private static void PrintProfileHelp()
+    {
+        Console.WriteLine("""
+用法：
+  nascache profile list [选项]
+  nascache profile folder <虚拟路径> [--top N]
+  nascache profile process <exe名> [--top N]
+  nascache profile advise [--folder=<路径> | --process=<exe名>]
+  nascache profile clear --all|--folder=<路径>|--process=<exe名> --yes
+""");
+    }
+
     private static int ParseInt(string? value, int fallback) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : fallback;
 
@@ -473,6 +654,7 @@ internal static class Program
   nascache purge   [选项]           清空所有后端的 SSD 缓存
   nascache prune   [--apply]        清理缓存根下已不属于当前后端的子目录（默认只列出）
   nascache rebuild [选项]           从后端实际内容重建索引
+  nascache profile <子命令> [选项]  访问画像：list / folder / process / advise / clear
   nascache init    [选项]           生成默认池配置
 
 选项:

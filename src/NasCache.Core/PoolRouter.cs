@@ -81,6 +81,7 @@ public sealed class PoolRouter : IDisposable
     private readonly Dictionary<string, ProbeFlight> _flights = new(StringComparer.OrdinalIgnoreCase);
     private readonly ManualResetEventSlim _probeStop = new(false);
     private Thread? _probeThread;
+    private ProfileRecorder? _profile;
     private bool _disposed;
 
     private sealed class ProbeFlight
@@ -105,6 +106,11 @@ public sealed class PoolRouter : IDisposable
     public PoolOptions Options => _options;
     public PoolIndex Index => _index;
     public IReadOnlyList<BackendRuntime> Backends => _order.Select(id => _backends[id]).ToList();
+
+    /// <summary>池级访问画像（统一一份数据，跨后端；不参与淘汰与预热）。</summary>
+    public ProfileRecorder? Profile => _profile;
+
+    public string ProfileDirectory => Path.Combine(_options.CacheRoot, "profiles", "v1");
 
     public event Action<BackendStateChange>? BackendStateChanged;
 
@@ -157,6 +163,16 @@ public sealed class PoolRouter : IDisposable
         var orphans = CacheRootPruner.CountOrphans(_options.CacheRoot, _order);
         if (orphans > 0)
             _log.Info($"缓存目录里有 {orphans} 个已不属于当前后端的子目录，可用 `nascache prune` 查看并清理。");
+
+        // 访问画像：开启或磁盘上已有旧数据时加载（关闭开关后仍可查看/清空历史数据）
+        var profileOptions = _options.Cache.Profile;
+        var profileStore = new ProfileStore(ProfileDirectory, _log);
+        if (profileOptions.Enabled || File.Exists(profileStore.FilePath))
+        {
+            _profile = new ProfileRecorder(profileOptions, ProfileDirectory, _log, _options.Cache.BlockSizeKb);
+            _profile.Initialize();
+            _profile.StartMaintenance();
+        }
 
         // 首次探测不能阻塞挂载：只等一个很小的预算（本地盘/移动硬盘通常几毫秒就带回容量读数），
         // SMB 不可达时不在这里等——实测这种探测能阻塞几分钟，等它等于把挂载卡死。
@@ -646,7 +662,7 @@ public sealed class PoolRouter : IDisposable
 
     // ---------- 打开与读写 ----------
 
-    public ICachedReadHandle OpenRead(string? dokanPath)
+    public ICachedReadHandle OpenRead(string? dokanPath, string? processName = null)
     {
         var resolved = Locate(dokanPath)
                        ?? throw new PoolException(PoolError.NotFound, $"文件不存在：{dokanPath}");
@@ -656,7 +672,7 @@ public sealed class PoolRouter : IDisposable
 
         try
         {
-            return resolved.Backend.Engine.OpenRead(resolved.RelativePath, resolved.PhysicalPath);
+            return resolved.Backend.Engine.OpenRead(resolved.RelativePath, resolved.PhysicalPath, _profile, processName);
         }
         catch (FileNotFoundException ex)
         {
@@ -1076,6 +1092,7 @@ public sealed class PoolRouter : IDisposable
         if (joined) _probeStop.Dispose();
 
         foreach (var runtime in _backends.Values) runtime.Engine.Dispose();
+        try { _profile?.Dispose(); } catch { /* ignore */ }
         _index.Dispose();
     }
 
