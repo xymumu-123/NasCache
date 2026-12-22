@@ -40,6 +40,13 @@ public sealed class CacheEngine : IDisposable
     /// <summary>统计刷新回调（控制台/UI）。</summary>
     public Action<CacheStatsSnapshot>? OnStats;
 
+    /// <summary>该文件当前是否有整文件缓存（SSD 或 RAM）。用于按画像预热时跳过已缓存文件。</summary>
+    public bool IsFileCached(string virtualPath)
+    {
+        if (_ssd.Find(virtualPath) != null) return true;
+        return _ram != null && _ram.Contains(RamCacheStore.FileKey(virtualPath));
+    }
+
     public CacheEngine(CacheOptions options, Log log)
     {
         _options = options;

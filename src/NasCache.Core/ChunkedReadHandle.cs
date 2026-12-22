@@ -97,6 +97,40 @@ public sealed class ChunkedReadHandle : ICachedReadHandle
         return done;
     }
 
+    /// <summary>
+    /// 按画像预热：直接把指定的当前块从后端读入块缓存。
+    /// 不依赖“非顺序重复访问”准入，也不写入访问画像（预热不是用户读取）。
+    /// </summary>
+    public bool WarmBlock(int index, out long bytes, out bool alreadyCached)
+    {
+        bytes = 0;
+        alreadyCached = false;
+        if (Volatile.Read(ref _disposed) != 0 || index < 0) return false;
+        var offset = (long)index * _chunkSize;
+        if (offset >= Length) return false;
+        var chunkLength = (int)Math.Min(_chunkSize, Length - offset);
+        if (chunkLength <= 0) return false;
+
+        if (_store.HasChunk(_virtualPath, index))
+        {
+            alreadyCached = true;
+            return true;
+        }
+
+        var buffer = ArrayPool<byte>.Shared.Rent(chunkLength);
+        try
+        {
+            var read = ReadBackend(offset, buffer.AsSpan(0, chunkLength));
+            bytes = read;
+            if (read < chunkLength) return false;
+            return _store.PutForWarm(_virtualPath, _stamp, index, buffer.AsSpan(0, chunkLength));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
     /// <summary>只记录进入块缓存维度（命中或准入）的块；读取路径外不落盘。</summary>
     private void RecordBlockAccess(int index, int offsetInBlock, int bytes)
     {

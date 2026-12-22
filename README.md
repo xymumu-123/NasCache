@@ -8,7 +8,7 @@ NasCache 基于 [Dokan](https://github.com/dokan-dev/dokany) 把多个后端目�
 - **可逆**：卸载后后端就是普通文件夹，没有私有格式；两个后端可以手工合并成一份完整数据。
 - **加速**：小文件整文件缓存、大文件块级缓存、RAM 一级缓存，多后端共用缓存根目录。
 
-当前版本：**v0.4.0**
+当前版本：**v0.4.1**
 
 ## 下载
 
@@ -16,10 +16,10 @@ NasCache 基于 [Dokan](https://github.com/dokan-dev/dokany) 把多个后端目�
 
 | 文件 | 说明 |
 | --- | --- |
-| `nascache-0.4.0-gui-win-x64.zip` | 图形界面版，解压后双击 `nascache-ui.exe` |
-| `nascache-0.4.0-cli-win-x64.zip` | 命令行版，解压后运行 `nascache.exe` |
+| `nascache-0.4.1-gui-win-x64.zip` | 图形界面版，解压后双击 `nascache-ui.exe` |
+| `nascache-0.4.1-cli-win-x64.zip` | 命令行版，解压后运行 `nascache.exe` |
 
-> **请勿使用 v0.3.0**：该版本在多路径聚合下「不改设置直接挂载」会长时间无响应，且改过后端路径后旧路径的文件仍会显示。v0.3.1 是修复过程中的内部构建，未单独发布。请直接使用 v0.4.0。
+> **请勿使用 v0.3.0**：该版本在多路径聚合下「不改设置直接挂载」会长时间无响应，且改过后端路径后旧路径的文件仍会显示。v0.3.1 是修复过程中的内部构建，未单独发布。请直接使用 v0.4.1。
 
 首次使用先安装 [Dokan 2.3.1.1000](https://github.com/dokan-dev/dokany/releases/tag/v2.3.1.1000) 驱动，否则无法挂载虚拟盘。GUI 需要管理员权限（挂载 Dokan 必需，已写进 manifest）。
 
@@ -36,6 +36,8 @@ NasCache 基于 [Dokan](https://github.com/dokan-dev/dokany) 把多个后端目�
 - **统一缓存淘汰**：整文件缓存与块缓存共用同一个 SSD 上限、同一条 LRU 队列——谁最久没被**读到**（不是只算打开那一刻）谁先被淘汰，不再让块无条件给整文件让位；进来多少腾多少，淘汰在后台线程完成，不拖慢正在进行的读写。
 - **RAM 一级缓存**：小文件在 SSD 上被重复命中后提升进内存；大文件热块在 SSD 命中 ≥ 3 次后同样提升，命中即零磁盘 IO。不超过「进内存的文件上限」（默认 16MB）的文件才会整份进内存。
 - **访问画像**：挂载盘上的所有真实读取统一记成**一份**画像（文件级 + 块级，每条记录内附进程归属小表），提供 **整体 / 按文件夹 / 按进程** 三种查看维度；用 4KB 页位图统计热块的有效覆盖与利用率（不落盘），按维度给出块大小建议（**只建议，不自动修改**）。保存在 `<缓存根>\profiles\v1\profile.jsonl`，默认上限 20 万文件 / 50 万块 / 512MB、90 天无访问清理、后台每 60 秒落盘，不改动淘汰逻辑。
+- **画像导出 / 导入**：三维度导出为明文 `.ncp.jsonl`（快照、单文件 ≤256MB）；整体/文件夹带 `machineId` 仅限本机使用，进程导出只保留目标进程归属、**可分享**给其他 NasCache 用户导入。导入**仅补充本地缺失**的文件/块/归属小项与进程汇总，不覆盖已有统计、不改归属进程名；文件已更新时只补归属不补块；导入行距导入时间超 90 天时只导入统计、热度清零；坏行跳过并计数。
+- **按画像预热（手动触发）**：在第五页签或 CLI 按文件夹 / 进程 / 已启用目标（勾选 `Targets[].Enabled`）手动预热；先校验后端文件长度与最后写入时间，已更新/缺失/空文件跳过；小文件整文件缓存、大文件只把画像记录的热块按字节区间映射到当前块大小后读入块缓存；已缓存跳过；预热句柄不绑定画像，不计入任何访问统计、不改热度。
 - **目录预热、失效校验、可观测统计**、WinForms 控制面板（五页签）与 CLI 两种形态。
 
 ## 适用场景
@@ -164,7 +166,7 @@ dotnet publish src\NasCache.Gui\NasCache.Gui.csproj -c Release -r win-x64 `
 | 缓存策略 | 缓存目录、SSD / RAM 容量、两级文件分档（进内存上限 / 整文件缓存上限）、后台预取 |
 | 一致性 | 打开时版本校验、校验结果复用秒数、后端离线时是否继续用缓存 |
 | 程序与日志 | 托盘与开机自启、日志级别与路径、CLI 配置导入导出 |
-| 访问画像 | 采集开关、占用概览；整体 / 按文件夹 / 按进程切换查询；利用率与块大小建议；文件 Top 与热块列表；保存为文件夹 / 进程目标 |
+| 访问画像 | 采集开关、占用概览、导出/导入画像；整体 / 按文件夹 / 按进程切换查询；利用率与块大小建议；文件 Top 与热块列表；保存为文件夹 / 进程目标、按画像预热当前目标 / 已启用目标与停止；已保存目标勾选启用状态 |
 
 改完设置后底部会显示「● 有未应用的更改」，点 **应用设置** 才写入配置：未挂载时只保存，已挂载时会询问是否立即重新挂载；缓存参数必须重新挂载才生效。后端列表的增删与排序是即时保存的。托盘与开机自启即时生效，不参与这套流程。
 
@@ -193,7 +195,7 @@ nascache bench <虚拟文件> [选项]  对单个文件测试顺序/随机读取
 nascache purge   [选项]           清空所有后端的 SSD 缓存
 nascache prune   [--apply]        清理缓存根下已不属于当前后端的子目录（默认只列出）
 nascache rebuild [选项]           从后端实际内容重建索引
-nascache profile <子命令> [选项]  访问画像：list / folder / process / advise / clear
+nascache profile <子命令> [选项]  访问画像：list / folder / process / advise / export / import / warm / clear
 nascache init    [选项]           生成默认池配置
 ```
 
@@ -226,10 +228,20 @@ nascache profile list --cache=C:\NasCache
 nascache profile folder \SteamLibrary\steamapps\common\SomeGame --cache=C:\NasCache
 nascache profile process SomeGame.exe --cache=C:\NasCache
 nascache profile advise --folder=\SteamLibrary\steamapps\common\SomeGame
+nascache profile export --overall --out=all.ncp.jsonl
+nascache profile export --folder=\SteamLibrary\steamapps\common\SomeGame --out=game.ncp.jsonl
+nascache profile export --process=SomeGame.exe --out=SomeGame.ncp.jsonl
+nascache profile import SomeGame.ncp.jsonl --dry-run
+nascache profile import SomeGame.ncp.jsonl
+nascache profile warm --folder=\SteamLibrary\steamapps\common\SomeGame --top 200
+nascache profile warm --process=SomeGame.exe
+nascache profile warm --targets
 nascache profile clear --folder=\SteamLibrary\steamapps\common\SomeGame --yes
 ```
 
-> `profile` 子命令的选项：`list` 看概览与占用；`folder <虚拟路径> [--top N]` / `process <exe名> [--top N]` 看单维度汇总、Top 文件与热块；`advise [--folder=<路径>|--process=<exe名>]` 只看块大小建议；`clear --all|--folder=<路径>|--process=<exe名> --yes` 清理画像。画像导出 / 导入（三维度）规划在 0.4.1。
+> `profile` 子命令的选项：`list` 看概览与占用；`folder <虚拟路径> [--top N]` / `process <exe名> [--top N]` 看单维度汇总、Top 文件与热块；`advise [--folder=<路径>|--process=<exe名>]` 只看块大小建议；`export --overall|--folder=<路径>|--process=<exe名> [--out=<文件>]` 导出 `.ncp.jsonl`（省略 `--out` 时写入当前目录 `nascache-profile-<维度>-<目标>-<时间>.ncp.jsonl`）；`import <文件> [--dry-run]` 先预览再导入，`--dry-run` 只统计不写；`warm --folder=<路径>|--process=<exe名>|--targets [--top N]` 按画像手动预热（`--targets` 预热已保存并勾选启用的文件夹/进程目标）；`clear --all|--folder=<路径>|--process=<exe名> --yes` 清理画像。
+>
+> 导出与导入规则：整体/文件夹导出写入 `machineId` 并只允许在同一台机器导入；进程导出不写 `machineId`、只保留目标进程的归属与块级记录，可在其他机器导入后按该进程预热。导入仅补充缺失，不覆盖已有统计与进程名。
 
 常用参数：
 
@@ -310,7 +322,7 @@ nascache profile clear --folder=\SteamLibrary\steamapps\common\SomeGame --yes
 | `AdviseUtilizationThreshold` | `0.30` | 低利用率阈值，低于它才给出调小建议 |
 | `AdviseMinBlocks` / `AdviseMinBytesMb` | `100` / `64` | 样本门槛：块数或字节数达到其一才给建议 |
 | `CandidateBlockSizesKb` | `64,128,256,512,1024` | 建议块大小档位（KB） |
-| `Targets` | 空 | 已保存的文件夹 / 进程目标（`BlockSizeKb` 为后续独立块大小预留，本版不生效） |
+| `Targets` | 空 | 已保存的文件夹 / 进程目标；`Enabled` 勾选状态决定是否纳入「预热已启用目标」（`BlockSizeKb` 为后续独立块大小预留，本版不生效） |
 
 ## 缓存目录结构
 
@@ -358,8 +370,9 @@ index.jsonl     # 权威索引：相对路径 → 后端 + 目录树 +「后端 
 - **索引规模**：`index.jsonl` 是 JSONL 全量快照，20 万文件时约 21 MB，回放约 0.9 秒（v0.3.2.1 起不再每次启动重写一遍快照）。再大建议改用分片或 SQLite。
 - **探测无法取消**：`Directory.Exists` 不能中途取消，所以一个卡住的探测会占住探测线程（只占这一个，不叠加）。后端恢复后它返回，状态自动恢复；要彻底可控需要换 SMB 客户端库自己做连接超时。
 - **访问画像只建议不改设置**：块大小建议只做提示，实际缓存仍使用全局 `BlockSizeKb`；已保存目标的独立 `BlockSizeKb` 只是预留位，要等 0.4.2+ 才生效。
-- **访问画像不参与淘汰**：0.4.0 的缓存淘汰仍是 v0.3.3 的统一 LRU（谁最久没读到谁先出），热度只用于展示、排序和后续版本。
-- **画像导出 / 导入尚未提供**：计划在 0.4.1（三维度导出导入；全局 / 文件夹仅本机可用，进程可分享；明文不加密；进程导出必带块级记录；导入仅补充缺失、不改归属进程名），不是独立块大小生效版本。
+- **访问画像不参与淘汰**：缓存淘汰仍是 v0.3.3 的统一 LRU（谁最久没读到谁先出），热度只用于展示、排序和后续版本。
+- **画像导出为明文**：`.ncp.jsonl` 不含文件内容，但包含虚拟路径、进程名、读取次数/字节/时间与热度；整体/文件夹导出仅限本机导入（`machineId` 绑定），进程导出可分享。导入只补充缺失，不导入时不会删除本地记录；单文件上限 256MB。
+- **按画像预热只做手动触发**：不自动在挂载后预热。版本校验以后端文件长度与最后写入秒为准；文件已更新时跳过（不预热旧块）。大文件只预热画像记录的热块，并映射到当前全局块大小；未记录的文件不预热。预热不写画像、不刷新热度、不改变淘汰顺序以外的任何统计。
 - **画像只存本地**：仅记录池内相对路径、进程文件名、读取次数 / 字节 / 时间等统计和 4KB 页位图演化出的有效覆盖，不采集文件内容、完整进程路径，不联网；可在界面关闭采集或清空。
 
 ## 常见问题
@@ -387,6 +400,7 @@ index.jsonl     # 权威索引：相对路径 → 后端 + 目录树 +「后端 
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v0.4.1 | 画像导出/导入与按画像预热：三维度导出 `.ncp.jsonl`（整体/文件夹带 `machineId` 仅限本机，进程导出可分享且必带块级记录，单文件 ≤256MB）；导入仅补充缺失、不覆盖已有统计/不改归属进程名、文件已更新只补归属不补块、超 90 天热度清零、坏行跳过与上限裁剪；GUI 第五页签与 CLI 新增导出/导入/按画像预热（文件夹/进程/已启用目标，`--top`，大文件只预热热块并按字节区间映射当前块大小，整文件缓存档整份预热，预热不计入画像）；已保存目标改为勾选启用状态；导出快照中的热度包含未结算增量 |
 | v0.4.0 | 访问画像：所有真实读取统一记录（文件级 + 块级 + 进程归属小表）；整体 / 文件夹 / 进程三维查看；4KB 页位图统计热块有效覆盖与利用率；按维度给出块大小建议（只建议不自动改）；画像存为 `<缓存根>\profiles\v1\profile.jsonl`（增量追加 + 60 秒后台落盘，20 万文件 / 50 万块 / 512MB 上限，90 天清理）；GUI 新增第五页签「访问画像」，CLI 新增 `nascache profile`；不改淘汰逻辑 |
 | v0.3.3 | 缓存淘汰规则统一：整文件与块合并到同一条 LRU 队列，按最近一次**读到数据**的时间比较，去掉「块必须给整文件让位」的两段式配额；淘汰量按「超出多少腾多少」；淘汰移到后台线程、改用队列尾部取最旧项（不再扫描全表）；整文件重复读取会刷新最近访问时间；清理过期元数据缓存；缓存盘写入失败在状态行标红提示；淘汰计数改为按条目数统计 |
 | v0.3.2.2 | 修复后端探测在网络不可达时会长时间阻塞的问题：探测改为单线程串行、每个后端同时只有一个在飞、带超时窗口，NAS 断电从「几分钟判不出来」变为约 3 秒判定离线；补齐 1231/1232/121/12002/19/21 等错误码映射为「设备未就绪 / 拒绝访问」；容量读数未知时不再拒绝写入 |

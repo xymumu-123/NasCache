@@ -80,11 +80,11 @@ public sealed class ProfileStore
         return result;
     }
 
-    private static void ParseLine(string line, LoadedProfile result)
+    internal static bool ParseLine(string line, LoadedProfile result)
     {
         using var doc = JsonDocument.Parse(line);
         var root = doc.RootElement;
-        if (!root.TryGetProperty("t", out var typeProp) || typeProp.ValueKind != JsonValueKind.String) return;
+        if (!root.TryGetProperty("t", out var typeProp) || typeProp.ValueKind != JsonValueKind.String) return false;
         var type = typeProp.GetString();
 
         switch (type)
@@ -120,7 +120,7 @@ public sealed class ProfileStore
                 };
                 ReadHistogram(root, "hs", file.Histogram);
                 ReadProcMap(root, file.Processes, blockShape: false);
-                if (file.Path.Length == 0) return;
+                if (file.Path.Length == 0) return false;
                 result.Files[file.Path] = file;
                 if (file.Id > 0) result.FileById[file.Id] = file;
                 break;
@@ -172,7 +172,11 @@ public sealed class ProfileStore
                 if (proc.Name.Length > 0) result.Processes[proc.Name] = proc;
                 break;
             }
+
+            default:
+                return false;
         }
+        return true;
     }
 
     private static void ReadHistogram(JsonElement root, string name, long[] target)

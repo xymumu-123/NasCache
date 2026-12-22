@@ -662,7 +662,7 @@ public sealed class PoolRouter : IDisposable
 
     // ---------- 打开与读写 ----------
 
-    public ICachedReadHandle OpenRead(string? dokanPath, string? processName = null)
+    public ICachedReadHandle OpenRead(string? dokanPath, string? processName = null, bool trackProfile = true)
     {
         var resolved = Locate(dokanPath)
                        ?? throw new PoolException(PoolError.NotFound, $"文件不存在：{dokanPath}");
@@ -672,7 +672,8 @@ public sealed class PoolRouter : IDisposable
 
         try
         {
-            return resolved.Backend.Engine.OpenRead(resolved.RelativePath, resolved.PhysicalPath, _profile, processName);
+            return resolved.Backend.Engine.OpenRead(resolved.RelativePath, resolved.PhysicalPath,
+                trackProfile ? _profile : null, processName);
         }
         catch (FileNotFoundException ex)
         {

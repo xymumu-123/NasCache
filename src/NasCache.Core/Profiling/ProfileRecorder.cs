@@ -4,7 +4,7 @@ namespace NasCache.Core;
 /// 访问画像记录器：热路径只在内存里累计；写盘、热度结算、裁剪与清理都在后台维护线程完成。
 /// 同一份数据按文件/块各存一条，进程归属作为记录内的小表；整体/文件夹/进程只是查询视角。
 /// </summary>
-public sealed class ProfileRecorder : IDisposable
+public sealed partial class ProfileRecorder : IDisposable
 {
     public const string OtherProcess = "other";
 

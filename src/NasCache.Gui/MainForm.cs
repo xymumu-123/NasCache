@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using DokanNet;
 using Microsoft.Win32;
@@ -50,9 +51,19 @@ public sealed class MainForm : Form
     private readonly ListView _lstProfileFiles = new();
     private readonly ListView _lstProfileBlocks = new();
     private readonly Label _lblProfileBlocks = new();
-    private readonly ListBox _lstProfileTargets = new();
+    private readonly CheckedListBox _lstProfileTargets = new();
     private readonly Button _btnProfileSaveFolder = new();
     private readonly Button _btnProfileSaveProcess = new();
+    private readonly Button _btnProfileExport = new();
+    private readonly Button _btnProfileImport = new();
+    private readonly Button _btnProfileWarmCurrent = new();
+    private readonly Button _btnProfileWarmTargets = new();
+    private readonly Button _btnProfileWarmStop = new();
+    private readonly Label _lblProfileWarmStatus = new();
+    private CancellationTokenSource? _profileWarmCts;
+    private bool _profileWarming;
+    private bool _profileImporting;
+    private bool _loadingProfileTargets;
     private TableLayoutPanel? _profileRoot;
     private TabPage? _profilePage;
     private TabControl? _tabs;
@@ -153,7 +164,7 @@ public sealed class MainForm : Form
     {
         Text = "NasCache - 多路径聚合缓存加速";
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(920, 940);
+        ClientSize = new Size(920, 990);
         MinimumSize = new Size(880, 720);
         Font = new Font("Microsoft YaHei UI", 9F);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -306,7 +317,7 @@ public sealed class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 6,
+            RowCount = 8,
             Padding = new Padding(10, 3, 10, 3),
         };
         _profileRoot = root;
@@ -315,9 +326,11 @@ public sealed class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 104F));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 78F));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 148F));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 100F));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 110F));
 
         // 第 0 行：开关、状态、刷新、清空
         var topBar = new FlowLayoutPanel
@@ -389,7 +402,71 @@ public sealed class MainForm : Form
         queryBar.Controls.Add(_btnProfileSaveProcess);
         root.Controls.Add(queryBar, 0, 1);
 
-        // 第 2 行：汇总与块大小建议（只建议，不自动修改）
+        // 第 2 行：画像导出/导入（规则提示）
+        var fileBar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        _btnProfileExport.Text = "导出画像…";
+        _btnProfileExport.Size = new Size(92, 27);
+        _btnProfileExport.Margin = new Padding(0, 0, 6, 0);
+        _btnProfileExport.Click += (_, _) => ExportProfileFromUi();
+        fileBar.Controls.Add(_btnProfileExport);
+
+        _btnProfileImport.Text = "导入画像…";
+        _btnProfileImport.Size = new Size(92, 27);
+        _btnProfileImport.Margin = new Padding(0, 0, 6, 0);
+        _btnProfileImport.Click += (_, _) => ImportProfileFromUi();
+        fileBar.Controls.Add(_btnProfileImport);
+
+        fileBar.Controls.Add(new Label
+        {
+            AutoSize = true,
+            ForeColor = SystemColors.GrayText,
+            Margin = new Padding(6, 6, 0, 0),
+            Text = "整体/文件夹导出仅限本机使用；进程导出可分享给其他 NasCache 用户。",
+        });
+        root.Controls.Add(fileBar, 0, 2);
+
+        // 第 3 行：按画像预热（手动触发，只做文件夹/进程/已启用目标）
+        var warmBar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        _btnProfileWarmCurrent.Text = "按画像预热当前目标";
+        _btnProfileWarmCurrent.Size = new Size(150, 27);
+        _btnProfileWarmCurrent.Margin = new Padding(0, 0, 6, 0);
+        _btnProfileWarmCurrent.Click += (_, _) => StartProfileWarm(targets: false);
+        warmBar.Controls.Add(_btnProfileWarmCurrent);
+
+        _btnProfileWarmTargets.Text = "预热已启用目标";
+        _btnProfileWarmTargets.Size = new Size(126, 27);
+        _btnProfileWarmTargets.Margin = new Padding(0, 0, 6, 0);
+        _btnProfileWarmTargets.Click += (_, _) => StartProfileWarm(targets: true);
+        warmBar.Controls.Add(_btnProfileWarmTargets);
+
+        _btnProfileWarmStop.Text = "停止预热";
+        _btnProfileWarmStop.Size = new Size(88, 27);
+        _btnProfileWarmStop.Margin = new Padding(0, 0, 6, 0);
+        _btnProfileWarmStop.Visible = false;
+        _btnProfileWarmStop.Click += (_, _) => _profileWarmCts?.Cancel();
+        warmBar.Controls.Add(_btnProfileWarmStop);
+
+        _lblProfileWarmStatus.AutoSize = true;
+        _lblProfileWarmStatus.Margin = new Padding(0, 5, 0, 0);
+        _lblProfileWarmStatus.Text = "按画像预热：手动触发，读取不计入画像。";
+        warmBar.Controls.Add(_lblProfileWarmStatus);
+        root.Controls.Add(warmBar, 0, 3);
+
+        // 第 4 行：汇总与块大小建议（只建议，不自动修改）
         _lblProfileSummary.AutoSize = true;
         _lblProfileSummary.Dock = DockStyle.Fill;
         _lblProfileSummary.BorderStyle = BorderStyle.FixedSingle;
@@ -397,9 +474,9 @@ public sealed class MainForm : Form
         _lblProfileSummary.Padding = new Padding(8, 4, 8, 4);
         _lblProfileSummary.Text = "挂载并产生真实读取后，这里显示读取参数、块缓存利用率与块大小建议。";
         _lblProfileSummary.Margin = new Padding(0, 2, 0, 6);
-        root.Controls.Add(_lblProfileSummary, 0, 2);
+        root.Controls.Add(_lblProfileSummary, 0, 4);
 
-        // 第 3 行：文件 Top
+        // 第 5 行：文件 Top
         _lstProfileFiles.Dock = DockStyle.Fill;
         _lstProfileFiles.View = View.Details;
         _lstProfileFiles.FullRowSelect = true;
@@ -415,9 +492,9 @@ public sealed class MainForm : Form
         _lstProfileFiles.Columns.Add("块数", 56, HorizontalAlignment.Right);
         _lstProfileFiles.Columns.Add("最后读取", 130);
         _lstProfileFiles.SelectedIndexChanged += (_, _) => LoadSelectedProfileBlocks();
-        root.Controls.Add(_lstProfileFiles, 0, 3);
+        root.Controls.Add(_lstProfileFiles, 0, 5);
 
-        // 第 4 行：热块
+        // 第 6 行：热块
         var blockPanel = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -446,9 +523,9 @@ public sealed class MainForm : Form
         _lstProfileBlocks.Columns.Add("有效覆盖", 84, HorizontalAlignment.Right);
         _lstProfileBlocks.Columns.Add("最后读取", 140);
         blockPanel.Controls.Add(_lstProfileBlocks, 0, 1);
-        root.Controls.Add(blockPanel, 0, 4);
+        root.Controls.Add(blockPanel, 0, 6);
 
-        // 第 5 行：已保存的目标（0.4.0 只保存与显示；每目标的独立块大小为预留位）
+        // 第 7 行：已保存的目标（勾选=纳入“预热已启用目标”；独立块大小为预留位）
         var targetPanel = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -462,12 +539,14 @@ public sealed class MainForm : Form
         targetPanel.Controls.Add(new Label
         {
             AutoSize = true,
-            Text = "已保存的画像目标（供后续预热与独立块大小设置使用；本版不自动生效）：",
+            Text = "已保存的画像目标（勾选 = 纳入“预热已启用目标”；独立块大小 0.4.2+ 生效）：",
         }, 0, 0);
         _lstProfileTargets.Dock = DockStyle.Fill;
         _lstProfileTargets.IntegralHeight = false;
+        _lstProfileTargets.CheckOnClick = true;
+        _lstProfileTargets.ItemCheck += OnProfileTargetItemCheck;
         targetPanel.Controls.Add(_lstProfileTargets, 0, 1);
-        root.Controls.Add(targetPanel, 0, 5);
+        root.Controls.Add(targetPanel, 0, 7);
 
         page.Controls.Add(root);
         return page;
@@ -498,15 +577,43 @@ public sealed class MainForm : Form
 
     private void RefreshProfileTargetsList()
     {
-        _lstProfileTargets.Items.Clear();
-        foreach (var target in _options.Profile.Targets)
+        _loadingProfileTargets = true;
+        try
         {
-            var kind = target.IsProcess ? "进程" : "文件夹";
-            var block = target.BlockSizeKb is { } kb ? $"{kb} KB" : "跟随全局";
-            _lstProfileTargets.Items.Add($"[{kind}] {target.Name}  →  {target.Target}  （{(target.Enabled ? "启用" : "停用")}，块大小 {block}）");
+            _lstProfileTargets.Items.Clear();
+            foreach (var target in _options.Profile.Targets)
+            {
+                var kind = target.IsProcess ? "进程" : "文件夹";
+                var block = target.BlockSizeKb is { } kb ? $"{kb} KB" : "跟随全局";
+                _lstProfileTargets.Items.Add($"[{kind}] {target.Name}  →  {target.Target}（块大小 {block}）", target.Enabled);
+            }
         }
-        if (_lstProfileTargets.Items.Count == 0)
-            _lstProfileTargets.Items.Add("（尚未保存任何目标）");
+        finally
+        {
+            _loadingProfileTargets = false;
+        }
+    }
+
+    private void OnProfileTargetItemCheck(object? sender, ItemCheckEventArgs e)
+    {
+        if (_loadingProfileTargets || _profileWarming) return;
+        if (e.Index < 0 || e.Index >= _options.Profile.Targets.Count)
+        {
+            e.NewValue = CheckState.Unchecked;
+            return;
+        }
+
+        var target = _options.Profile.Targets[e.Index];
+        target.Enabled = e.NewValue == CheckState.Checked;
+        if (!ReferenceEquals(_pool.Cache.Profile, _options.Profile))
+        {
+            var other = _pool.Cache.Profile.Targets.FirstOrDefault(t =>
+                t.IsProcess == target.IsProcess &&
+                string.Equals(t.Target, target.Target, StringComparison.OrdinalIgnoreCase));
+            if (other != null) other.Enabled = target.Enabled;
+        }
+        SavePool();
+        AppendLog($"画像目标 {(target.IsProcess ? "进程" : "文件夹")} {target.Target} 已{(target.Enabled ? "启用" : "停用")}（用于“预热已启用目标”）。");
     }
 
     private void UpdateProfileTargetChoices()
@@ -517,8 +624,7 @@ public sealed class MainForm : Form
         if (dim == ProfileDimension.Overall || profile == null)
         {
             _cboProfileTarget.Enabled = false;
-            _btnProfileSaveFolder.Enabled = false;
-            _btnProfileSaveProcess.Enabled = false;
+            UpdateProfileActionButtons();
             return;
         }
 
@@ -538,8 +644,21 @@ public sealed class MainForm : Form
             if (resetTarget && _cboProfileTarget.Items.Count > 0) _cboProfileTarget.Text = _cboProfileTarget.Items[0]?.ToString() ?? "";
         }
 
-        _btnProfileSaveFolder.Enabled = dim == ProfileDimension.Folder;
-        _btnProfileSaveProcess.Enabled = dim == ProfileDimension.Process;
+        UpdateProfileActionButtons();
+    }
+
+    private void UpdateProfileActionButtons()
+    {
+        var mounted = _router != null && ActiveProfile != null;
+        var dim = CurrentProfileDimension;
+        _btnProfileExport.Enabled = !_profileImporting;
+        _btnProfileImport.Enabled = !_profileImporting && !_profileWarming;
+        _btnProfileWarmCurrent.Enabled = mounted && !_profileImporting && !_profileWarming && dim != ProfileDimension.Overall;
+        _btnProfileWarmTargets.Enabled = mounted && !_profileImporting && !_profileWarming;
+        _btnProfileWarmStop.Visible = _profileWarming;
+        _lstProfileTargets.Enabled = !_profileImporting && !_profileWarming;
+        _btnProfileSaveFolder.Enabled = mounted && !_profileImporting && !_profileWarming && dim == ProfileDimension.Folder;
+        _btnProfileSaveProcess.Enabled = mounted && !_profileImporting && !_profileWarming && dim == ProfileDimension.Process;
     }
 
     private void RefreshProfileAll()
@@ -736,11 +855,326 @@ public sealed class MainForm : Form
         SavePool();
         RefreshProfileTargetsList();
         RefreshDirtyUi();
-        AppendLog($"已保存画像目标：{(folder ? "文件夹" : "进程")} {target.Target}（0.4.0 仅保存，供后续预热与独立块大小使用）");
+        AppendLog($"已保存画像目标：{(folder ? "文件夹" : "进程")} {target.Target}（默认勾选启用，可用于“预热已启用目标”；独立块大小 0.4.2+ 生效）");
+    }
+
+    private void ExportProfileFromUi()
+    {
+        var dim = CurrentProfileDimension;
+        var target = dim == ProfileDimension.Overall ? string.Empty : (_cboProfileTarget.Text ?? string.Empty).Trim();
+        if (dim != ProfileDimension.Overall && target.Length == 0)
+        {
+            MessageBox.Show(this, "请先选择或输入目标，再导出该维度的画像。", "导出访问画像", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var token = dim == ProfileDimension.Overall ? "all" : SafeProfileFileToken(target);
+        using var dialog = new SaveFileDialog
+        {
+            Title = "导出访问画像",
+            Filter = "NasCache 画像 (*.ncp.jsonl)|*.ncp.jsonl|所有文件|*.*",
+            FileName = $"nascache-profile-{ProfileExchangeFormat.ToDimString(dim)}-{token}-{DateTime.Now:yyyyMMdd-HHmmss}.ncp.jsonl",
+            DefaultExt = "ncp.jsonl",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+
+        ProfileExportResult result;
+        try
+        {
+            var profile = ActiveProfile;
+            if (profile != null)
+            {
+                result = profile.Export(dim, dim == ProfileDimension.Overall ? null : target, dialog.FileName);
+            }
+            else
+            {
+                var dir = Path.Combine(NormalizeCacheDirForProfile(), "profiles", "v1");
+                using var log = new Log(null, LogLevel.Error, false);
+                using var temp = new ProfileRecorder(_options.Profile, dir, log, _options.BlockSizeKb);
+                temp.Initialize();
+                result = temp.Export(dim, dim == ProfileDimension.Overall ? null : target, dialog.FileName);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "导出失败：" + ex.Message, "导出访问画像", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        if (!result.Ok)
+        {
+            MessageBox.Show(this, "导出失败：" + result.Error, "导出访问画像", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        var label = dim switch
+        {
+            ProfileDimension.Folder => $"文件夹 {result.Target}",
+            ProfileDimension.Process => $"进程 {result.Target}",
+            _ => "整体",
+        };
+        var shareText = dim == ProfileDimension.Process
+            ? "此文件可分享给其他用户导入，并按该进程预热。"
+            : "此文件仅限本机使用（含 machineId 绑定），请勿分享给他人。";
+        MessageBox.Show(this,
+            $"已导出访问画像（{label}）：\r\n{result.Path}\r\n\r\n" +
+            $"文件 {result.Files} | 块 {result.Blocks} | 进程 {result.Processes} | {CacheStatsSnapshot.FormatSize(result.Bytes)}\r\n{shareText}",
+            "导出访问画像", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        AppendLog($"已导出访问画像（{label}）：{result.Path}（{result.Files} 文件 / {result.Blocks} 块 / {result.Processes} 进程，{CacheStatsSnapshot.FormatSize(result.Bytes)}）");
+    }
+
+    private async void ImportProfileFromUi()
+    {
+        if (_profileImporting || _profileWarming) return;
+        using var dialog = new OpenFileDialog
+        {
+            Title = "导入访问画像",
+            Filter = "NasCache 画像 (*.ncp.jsonl;*.jsonl)|*.ncp.jsonl;*.jsonl|所有文件|*.*",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+
+        var file = dialog.FileName;
+        ProfileRecorder? profile = ActiveProfile;
+        ProfileRecorder? temp = null;
+        Log? tempLog = null;
+        if (profile == null)
+        {
+            tempLog = new Log(null, LogLevel.Error, false);
+            var dir = Path.Combine(NormalizeCacheDirForProfile(), "profiles", "v1");
+            temp = new ProfileRecorder(_options.Profile, dir, tempLog, _options.BlockSizeKb);
+            temp.Initialize();
+            profile = temp;
+        }
+
+        _profileImporting = true;
+        UpdateProfileActionButtons();
+        try
+        {
+            var preview = profile.Import(file, dryRun: true);
+            if (!preview.Ok)
+            {
+                MessageBox.Show(this, "导入失败：" + preview.Error, "导入访问画像", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            var text = FormatImportPreview(file, preview) +
+                       "\r\n\r\n导入仅补充本地缺失的记录，不覆盖已有统计，不修改归属进程名；\r\n超过 90 天的记录不导入热度。确认导入吗？";
+            if (MessageBox.Show(this, text, "导入访问画像", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button1) != DialogResult.Yes)
+                return;
+
+            var profileToUse = profile;
+            var result = await Task.Run(() => profileToUse.Import(file, dryRun: false));
+            if (!result.Ok)
+            {
+                MessageBox.Show(this, "导入失败：" + result.Error, "导入访问画像", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            var summary = FormatImportResult(result);
+            MessageBox.Show(this, summary + (result.DiskWriteFailed
+                    ? "\r\n\r\n警告：内存已导入，但落盘失败；请检查缓存盘空间，稍后会由后台重试。"
+                    : string.Empty),
+                "导入访问画像", MessageBoxButtons.OK,
+                result.DiskWriteFailed ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+            AppendLog("导入访问画像：" + summary.Replace("\r\n", "；"));
+            _profileSelectedPath = null;
+            RefreshProfileAll();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "导入失败：" + ex.Message, "导入访问画像", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _profileImporting = false;
+            UpdateProfileActionButtons();
+            try { temp?.Dispose(); } catch { /* ignore */ }
+            tempLog?.Dispose();
+        }
+    }
+
+    private static string FormatImportPreview(string file, ProfileImportResult preview)
+    {
+        var header = preview.Header;
+        if (header == null) return string.Empty;
+        var dim = header.Dimension switch
+        {
+            ProfileDimension.Folder => $"文件夹 {header.Target}",
+            ProfileDimension.Process => $"进程 {header.Target}",
+            _ => "整体",
+        };
+        var machine = header.Dimension == ProfileDimension.Process ? "未绑定（可跨机导入）" : header.MachineId;
+        var created = header.CreatedSec > 0
+            ? DateTimeOffset.FromUnixTimeSeconds(header.CreatedSec).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+            : "未知";
+        return $"文件：{Path.GetFileName(file)}\r\n" +
+               $"维度：{dim}\r\n来源机器：{machine}\r\n导出时间：{created}（程序 {header.App}）\r\n" +
+               $"声明记录：文件 {header.Files} | 块 {header.Blocks} | 进程 {header.Processes}（坏行 {preview.SkippedBadLines}）\r\n" +
+               $"预计补充：文件 {preview.NewFiles} | 块 {preview.NewBlocks} | 进程归属 {preview.MergedAttributions} | 进程 {preview.NewProcesses}\r\n" +
+               $"跳过：旧版本块 {preview.SkippedOldVersionBlocks} | 超上限块 {preview.SkippedLimitBlocks} | 超 90 天热度清零 {preview.StaleHeatCleared}";
+    }
+
+    private static string FormatImportResult(ProfileImportResult result) =>
+        $"导入完成：新增文件 {result.NewFiles} | 新增块 {result.NewBlocks} | 补入进程归属 {result.MergedAttributions} | 新增进程 {result.NewProcesses}\r\n" +
+        $"跳过：坏行 {result.SkippedBadLines} | 旧版本块 {result.SkippedOldVersionBlocks} | 超上限块 {result.SkippedLimitBlocks} | 超 90 天热度清零 {result.StaleHeatCleared} | 裁剪 文件 {result.TrimmedFiles} / 块 {result.TrimmedBlocks}\r\n" +
+        $"本地画像现有：文件 {result.LocalFilesAfter} | 块 {result.LocalBlocksAfter} | 进程 {result.LocalProcessesAfter}";
+
+    private void StartProfileWarm(bool targets)
+    {
+        if (_profileWarming) return;
+        if (_router == null || ActiveProfile == null)
+        {
+            MessageBox.Show(this, "请先挂载虚拟盘，再按画像预热。", "按画像预热", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (_profileImporting)
+        {
+            MessageBox.Show(this, "正在导入访问画像，请稍候再预热。", "按画像预热", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var dim = CurrentProfileDimension;
+        var target = (_cboProfileTarget.Text ?? string.Empty).Trim();
+        if (!targets)
+        {
+            if (dim == ProfileDimension.Overall)
+            {
+                MessageBox.Show(this, "按画像预热只支持“按文件夹”或“按进程”，请切换查看维度并选择目标。", "按画像预热",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (target.Length == 0)
+            {
+                MessageBox.Show(this, "请先选择或输入目标，再按画像预热。", "按画像预热", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+        }
+
+        var router = _router;
+        var cts = new CancellationTokenSource();
+        _profileWarmCts = cts;
+        _profileWarming = true;
+        _lblProfileWarmStatus.Text = targets ? "预热已启用目标：准备中…" : $"预热 {target}：准备中…";
+        UpdateProfileActionButtons();
+
+        var options = new ProfileWarmOptions
+        {
+            CancellationToken = cts.Token,
+            Progress = p =>
+            {
+                var label = p.Dimension == ProfileDimension.Process ? $"进程 {p.Target}" : $"文件夹 {p.Target}";
+                var text = $"预热中 [{label}] {p.FilesDone}/{p.FilesTotal}，热块 {p.BlocksWarmed}，读取 {CacheStatsSnapshot.FormatSize(p.Bytes)}";
+                SafeInvoke(() =>
+                {
+                    if (_profileWarming) _lblProfileWarmStatus.Text = text;
+                });
+            },
+        };
+        AppendLog(targets ? "开始按画像预热已启用目标（后台进行，读取不计入画像）..." : $"开始按画像预热 {target}（后台进行，读取不计入画像）...");
+
+        Task.Run(() =>
+        {
+            try
+            {
+                if (targets)
+                {
+                    var results = ProfileWarmer.WarmTargets(router, options);
+                    SafeInvoke(() => FinishProfileWarm(results, null));
+                }
+                else
+                {
+                    var result = dim == ProfileDimension.Folder
+                        ? ProfileWarmer.WarmFolder(router, target, options)
+                        : ProfileWarmer.WarmProcess(router, target, options);
+                    SafeInvoke(() => FinishProfileWarm(new List<ProfileWarmResult> { result }, null));
+                }
+            }
+            catch (Exception ex)
+            {
+                SafeInvoke(() => FinishProfileWarm(null, ex));
+            }
+        });
+    }
+
+    private void FinishProfileWarm(List<ProfileWarmResult>? results, Exception? error)
+    {
+        _profileWarming = false;
+        var cts = _profileWarmCts;
+        _profileWarmCts = null;
+        try { cts?.Cancel(); cts?.Dispose(); } catch { /* ignore */ }
+        UpdateProfileActionButtons();
+
+        if (error != null)
+        {
+            _lblProfileWarmStatus.Text = "预热失败。";
+            AppendLog("按画像预热失败：" + error.Message);
+            MessageBox.Show(this, "按画像预热失败：" + error.Message, "按画像预热", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        if (results == null || results.Count == 0)
+        {
+            _lblProfileWarmStatus.Text = "没有可预热的文件。";
+            return;
+        }
+
+        var anyCandidates = false;
+        var canceled = false;
+        var lines = new List<string>();
+        foreach (var result in results)
+        {
+            var text = FormatWarmResult(result);
+            lines.Add(text);
+            AppendLog("按画像预热：" + text.Replace("\r\n", "；"));
+            if (result.Canceled) canceled = true;
+            if (result.Ok && !result.NoCandidates) anyCandidates = true;
+        }
+
+        _lblProfileWarmStatus.Text = canceled ? "预热已取消（完成部分有效）。" : anyCandidates ? "预热完成。" : "没有可预热的文件。";
+        var summary = string.Join("\r\n\r\n", lines);
+        MessageBox.Show(this, summary, "按画像预热", MessageBoxButtons.OK, anyCandidates ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+    }
+
+    private static string FormatWarmResult(ProfileWarmResult result)
+    {
+        var label = result.Dimension switch
+        {
+            ProfileDimension.Process => $"进程 {result.Target}",
+            ProfileDimension.Folder => $"文件夹 {result.Target}",
+            _ => "目标",
+        };
+        if (!result.Ok) return $"{label}：预热失败：{result.Error}";
+        if (result.NoCandidates)
+            return $"{label}：{(result.FilesMatched == 0 ? "画像中没有匹配的记录" : "没有可预热的文件")}";
+        var extra = result.Canceled ? "，已取消（完成部分有效）" : string.Empty;
+        return $"{label}：匹配 {result.FilesMatched} 个文件，本次计划 {result.FilesPlanned}，预热 {result.FilesWarmed} 个" +
+               $"（跳过 已缓存 {result.FilesSkippedCached}/已更新 {result.FilesSkippedUpdated}/缺失 {result.FilesSkippedMissing}/离线 {result.FilesSkippedOffline}/空 {result.FilesSkippedEmpty}/无热块 {result.FilesSkippedNoBlocks}）；" +
+               $"热块 计划 {result.BlocksPlanned}，本次预热 {result.BlocksWarmed}，已缓存 {result.BlocksSkippedCached}，失败 {result.BlocksFailed}；" +
+               $"读取 {CacheStatsSnapshot.FormatSize(result.Bytes)}，用时 {result.ElapsedMs} ms{extra}";
+    }
+
+    private static string SafeProfileFileToken(string text)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var builder = new StringBuilder();
+        foreach (var ch in text.Trim('\\', '/'))
+        {
+            if (ch is '\\' or '/') builder.Append('_');
+            else if (Array.IndexOf(invalid, ch) >= 0) builder.Append('_');
+            else builder.Append(ch);
+            if (builder.Length >= 40) break;
+        }
+        var token = builder.ToString().Trim('_', '.', ' ');
+        return token.Length == 0 ? "target" : token;
     }
 
     private void ClearAllProfileFromUi()
     {
+        if (_profileWarming || _profileImporting)
+        {
+            MessageBox.Show(this, "访问画像正在预热或导入，请先等待完成后再清空。", "访问画像", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         var confirm = MessageBox.Show(this,
             "确定要清空全部访问画像吗？\r\n\r\n包括所有文件/块的历史读取统计、块利用率与进程归属，清空后无法恢复。\r\n（不会影响缓存数据本身）",
             "清空访问画像", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
@@ -2705,6 +3139,7 @@ public sealed class MainForm : Form
         var hasSelection = SelectedBackend() != null;
         _btnRemoveBackend.Enabled = hasSelection && !mounted;
         _btnToggleReadOnly.Enabled = hasSelection;
+        UpdateProfileActionButtons();
     }
 
     // ================= 工具 =================
@@ -2865,6 +3300,7 @@ public sealed class MainForm : Form
         _closing = true;
         _timer.Stop();
         try { _warmCts?.Cancel(); } catch { /* ignore */ }
+        try { _profileWarmCts?.Cancel(); } catch { /* ignore */ }
         Unmount();
 
         if (_tray != null)

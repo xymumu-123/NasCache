@@ -241,6 +241,20 @@ public sealed class ChunkCacheStore : IDisposable
         }
     }
 
+    /// <summary>该块当前是否已在块缓存或待落盘队列/ RAM 热块中。</summary>
+    public bool HasChunk(string virtualPath, int index)
+    {
+        if (index < 0) return false;
+        lock (_sync)
+        {
+            if (!_sets.TryGetValue(virtualPath, out var set)) return false;
+            if (set.ChunkSize != ChunkSize) return false;
+            if (set.Chunks.ContainsKey(index)) return true;
+            if (_pending.Contains(set.Key + ":" + index)) return true;
+        }
+        return _ram != null && _ram.Contains(RamCacheStore.ChunkKey(virtualPath, ChunkSize, index));
+    }
+
     /// <summary>
     /// 记录某个块被非顺序访问过；返回 true 表示这块之前已经被非顺序访问过（值得缓存）。
     /// 记录放在存储层，保证同一个文件被多个句柄打开时也能识别出重复随机访问。
@@ -410,33 +424,56 @@ public sealed class ChunkCacheStore : IDisposable
     }
 
     /// <summary>写入一个块（异步落盘，不阻塞读取线程）。</summary>
-    public void Put(string virtualPath, FileStamp stamp, int index, ReadOnlySpan<byte> data)
+    public void Put(string virtualPath, FileStamp stamp, int index, ReadOnlySpan<byte> data) =>
+        EnqueueChunkWrite(virtualPath, stamp, index, data, waitForCapacity: false);
+
+    /// <summary>按画像预热写入：队列满时等待而不是丢弃，保证每个热块都真正入队。</summary>
+    public bool PutForWarm(string virtualPath, FileStamp stamp, int index, ReadOnlySpan<byte> data) =>
+        EnqueueChunkWrite(virtualPath, stamp, index, data, waitForCapacity: true);
+
+    private bool EnqueueChunkWrite(string virtualPath, FileStamp stamp, int index, ReadOnlySpan<byte> data, bool waitForCapacity)
     {
-        if (_disposed || data.Length == 0) return;
+        if (_disposed || data.Length == 0) return false;
 
         string key;
         string pendingKey;
         lock (_sync)
         {
-            if (!_sets.TryGetValue(virtualPath, out var set)) return;
+            if (!_sets.TryGetValue(virtualPath, out var set)) return false;
             if (set.Length != stamp.Length || set.LastWriteUtcTicks != stamp.LastWriteUtcTicks || set.ChunkSize != ChunkSize)
             {
                 // 文件版本已变化，交给打开流程做整体失效，这里不写旧数据
-                return;
+                return false;
             }
 
             key = set.Key;
             pendingKey = key + ":" + index;
-            if (!_pending.Add(pendingKey)) return;
+            if (!_pending.Add(pendingKey)) return false;
         }
 
         var buffer = ArrayPool<byte>.Shared.Rent(data.Length);
         data.CopyTo(buffer);
-        if (!_writes.Writer.TryWrite(new ChunkWrite(pendingKey, virtualPath, key, index, buffer, data.Length)))
+        var item = new ChunkWrite(pendingKey, virtualPath, key, index, buffer, data.Length);
+        if (waitForCapacity)
         {
-            ArrayPool<byte>.Shared.Return(buffer);
-            lock (_sync) _pending.Remove(pendingKey);
+            try
+            {
+                _writes.Writer.WriteAsync(item).AsTask().GetAwaiter().GetResult();
+                return true;
+            }
+            catch (Exception ex) when (ex is ChannelClosedException or OperationCanceledException)
+            {
+                // 缓存已释放，落到下面的回滚
+            }
         }
+        else if (_writes.Writer.TryWrite(item))
+        {
+            return true;
+        }
+
+        ArrayPool<byte>.Shared.Return(buffer);
+        lock (_sync) _pending.Remove(pendingKey);
+        return false;
     }
 
     private void MoveToFront(ChunkRecord record)

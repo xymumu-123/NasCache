@@ -8,7 +8,7 @@ namespace NasCache.App;
 internal static class Program
 {
     private const string ProductName = "NasCache";
-    private const string ProductVersion = "v0.4.0";
+    private const string ProductVersion = "v0.4.1";
     private const string DefaultConfigName = "nascache.json";
 
     private static readonly HashSet<string> Commands = new(StringComparer.OrdinalIgnoreCase)
@@ -19,7 +19,7 @@ internal static class Program
     private static readonly HashSet<string> FlagOptions = new(StringComparer.OrdinalIgnoreCase)
     {
         "readonly", "no-ram", "no-prefetch", "no-validate", "quiet", "help", "apply", "dry-run",
-        "all", "advise", "yes",
+        "all", "advise", "yes", "overall", "targets",
     };
 
     public static int Main(string[] args)
@@ -466,6 +466,9 @@ internal static class Program
             return 0;
         }
 
+        if (action == "warm")
+            return ProfileWarm(cli, pool, log);
+
         using var recorder = new ProfileRecorder(options, directory, log, pool.Cache.BlockSizeKb);
         recorder.Initialize();
 
@@ -515,6 +518,12 @@ internal static class Program
                 return 0;
             }
 
+            case "export":
+                return ProfileExport(cli, recorder);
+
+            case "import":
+                return ProfileImport(cli, recorder);
+
             case "clear":
             {
                 if (!cli.Has("yes"))
@@ -553,6 +562,249 @@ internal static class Program
                 PrintProfileHelp();
                 return 2;
         }
+    }
+
+
+    private static int ProfileExport(CliArgs cli, ProfileRecorder recorder)
+    {
+        var hasOverall = cli.Has("overall");
+        var folder = cli.Get("folder");
+        var process = cli.Get("process");
+        var count = (hasOverall ? 1 : 0) + (string.IsNullOrWhiteSpace(folder) ? 0 : 1) + (string.IsNullOrWhiteSpace(process) ? 0 : 1);
+        if (count != 1)
+        {
+            Console.Error.WriteLine("请指定且仅指定一个维度：--overall、--folder=<虚拟路径> 或 --process=<exe名>。");
+            return 2;
+        }
+
+        ProfileDimension dimension;
+        string? target;
+        if (hasOverall)
+        {
+            dimension = ProfileDimension.Overall;
+            target = null;
+        }
+        else if (!string.IsNullOrWhiteSpace(folder))
+        {
+            dimension = ProfileDimension.Folder;
+            target = folder;
+        }
+        else
+        {
+            dimension = ProfileDimension.Process;
+            target = process;
+        }
+
+        var outPath = cli.Get("out");
+        if (string.IsNullOrWhiteSpace(outPath))
+        {
+            var token = dimension == ProfileDimension.Overall ? "all" : SafeFileToken(target ?? "", 40);
+            var name = $"nascache-profile-{ProfileExchangeFormat.ToDimString(dimension)}-{token}-{DateTime.Now:yyyyMMdd-HHmmss}.ncp.jsonl";
+            outPath = Path.Combine(Environment.CurrentDirectory, name);
+        }
+
+        var result = recorder.Export(dimension, target, outPath);
+        if (!result.Ok)
+        {
+            Console.Error.WriteLine("导出失败：" + result.Error);
+            return 1;
+        }
+
+        var label = result.Dimension switch
+        {
+            ProfileDimension.Folder => $"文件夹 {result.Target}",
+            ProfileDimension.Process => $"进程 {result.Target}",
+            _ => "整体",
+        };
+        Console.WriteLine($"已导出访问画像（{label}）：{result.Path}");
+        Console.WriteLine($"文件 {result.Files} | 块 {result.Blocks} | 进程 {result.Processes} | 大小 {CacheStatsSnapshot.FormatSize(result.Bytes)} | 用时 {result.ElapsedMs} ms");
+        Console.WriteLine(result.Dimension == ProfileDimension.Process
+            ? "此文件可分享给其他用户导入，并按该进程预热（导入时按文件内进程名原样归属）。"
+            : "此文件仅限本机使用（含 machineId 绑定），请勿分享给他人。");
+        return 0;
+    }
+
+    private static int ProfileImport(CliArgs cli, ProfileRecorder recorder)
+    {
+        var file = cli.Positional.Skip(1).FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(file))
+        {
+            Console.Error.WriteLine("用法：nascache profile import <文件.ncp.jsonl> [--dry-run]");
+            return 2;
+        }
+
+        var dryRun = cli.Has("dry-run");
+        var preview = recorder.Import(file, dryRun: true);
+        if (!preview.Ok)
+        {
+            Console.Error.WriteLine("导入失败：" + preview.Error);
+            return 1;
+        }
+
+        PrintImportPreview(file, preview);
+        if (dryRun)
+        {
+            Console.WriteLine("（预览模式：未写入画像）");
+            return 0;
+        }
+
+        var result = recorder.Import(file, dryRun: false);
+        if (!result.Ok)
+        {
+            Console.Error.WriteLine("导入失败：" + result.Error);
+            return 1;
+        }
+
+        Console.WriteLine($"导入完成：新增文件 {result.NewFiles} | 新增块 {result.NewBlocks} | 补入进程归属 {result.MergedAttributions} | 新增进程 {result.NewProcesses}");
+        Console.WriteLine($"跳过：坏行 {result.SkippedBadLines} | 旧版本文件的块 {result.SkippedOldVersionBlocks} | 超上限的块 {result.SkippedLimitBlocks}" +
+                          $" | 超 90 天清零热度 {result.StaleHeatCleared} | 裁剪 文件 {result.TrimmedFiles} / 块 {result.TrimmedBlocks}");
+        Console.WriteLine($"本地画像现有：文件 {result.LocalFilesAfter} | 块 {result.LocalBlocksAfter} | 进程 {result.LocalProcessesAfter}");
+        if (result.NewFiles == 0 && result.NewBlocks == 0 && result.MergedAttributions == 0 && result.NewProcesses == 0)
+            Console.WriteLine("本地记录已完整，没有需要补充的内容（导入仅补充缺失）。");
+        if (result.DiskWriteFailed)
+        {
+            Console.Error.WriteLine("警告：内存已导入，但落盘失败；请检查缓存盘空间，稍后会由后台重试。");
+            return 1;
+        }
+        return 0;
+    }
+
+    private static void PrintImportPreview(string file, ProfileImportResult preview)
+    {
+        var header = preview.Header;
+        if (header == null) return;
+        var dim = header.Dimension switch
+        {
+            ProfileDimension.Folder => $"文件夹 {header.Target}",
+            ProfileDimension.Process => $"进程 {header.Target}",
+            _ => "整体",
+        };
+        var machine = header.Dimension == ProfileDimension.Process
+            ? "未绑定（可跨机导入）"
+            : header.MachineId;
+        var created = header.CreatedSec > 0
+            ? DateTimeOffset.FromUnixTimeSeconds(header.CreatedSec).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+            : "未知";
+        Console.WriteLine($"导入预览：{Path.GetFullPath(file)}");
+        Console.WriteLine($"  维度：{dim} | 来源机器：{machine} | 导出时间：{created} | 导出程序：{header.App}");
+        Console.WriteLine($"  声明记录：文件 {header.Files} | 块 {header.Blocks} | 进程 {header.Processes} | 跳过坏行 {preview.SkippedBadLines}");
+        Console.WriteLine($"  预计补充：新增文件 {preview.NewFiles} | 新增块 {preview.NewBlocks} | 补入归属 {preview.MergedAttributions} | 新增进程 {preview.NewProcesses}" +
+                          $" | 旧版本块跳过 {preview.SkippedOldVersionBlocks} | 超上限块 {preview.SkippedLimitBlocks} | 超 90 天热度清零 {preview.StaleHeatCleared}");
+        Console.WriteLine("  规则：仅补充缺失（已有统计与进程名不改动）；文件已更新时只补进程归属不补块。");
+    }
+
+    private static int ProfileWarm(CliArgs cli, PoolOptions pool, Log log)
+    {
+        var folder = cli.Get("folder");
+        var process = cli.Get("process");
+        var targets = cli.Has("targets");
+        var count = (string.IsNullOrWhiteSpace(folder) ? 0 : 1) + (string.IsNullOrWhiteSpace(process) ? 0 : 1) + (targets ? 1 : 0);
+        if (count != 1)
+        {
+            Console.Error.WriteLine("请指定且仅指定一个预热对象：--folder=<虚拟路径>、--process=<exe名> 或 --targets。");
+            return 2;
+        }
+
+        var top = Math.Max(0, ParseInt(cli.Get("top"), 0));
+        using var cts = new CancellationTokenSource();
+        var lastPrint = DateTime.MinValue;
+        var options = new ProfileWarmOptions
+        {
+            TopFiles = top,
+            CancellationToken = cts.Token,
+            Progress = p =>
+            {
+                var now = DateTime.UtcNow;
+                if (p.FilesDone < p.FilesTotal && (now - lastPrint).TotalMilliseconds < 1000) return;
+                lastPrint = now;
+                var label = p.Dimension == ProfileDimension.Process ? $"进程 {p.Target}" : $"文件夹 {p.Target}";
+                Console.WriteLine($"预热中 [{label}] {p.FilesDone}/{p.FilesTotal}，热块 {p.BlocksWarmed}，读取 {CacheStatsSnapshot.FormatSize(p.Bytes)}  {p.CurrentPath}");
+            },
+        };
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+            Console.WriteLine("正在停止预热...");
+        };
+
+        using var router = new PoolRouter(pool, log);
+        router.Initialize();
+
+        if (targets)
+        {
+            var results = ProfileWarmer.WarmTargets(router, options);
+            if (results.Count == 1 && results[0].FilesMatched == 0 && !string.IsNullOrEmpty(results[0].Error))
+            {
+                Console.Error.WriteLine(results[0].Error);
+                return 2;
+            }
+
+            var anyCandidates = false;
+            var failed = false;
+            foreach (var result in results)
+            {
+                PrintWarmResult(result);
+                if (!result.Ok) failed = true;
+                if (!result.NoCandidates) anyCandidates = true;
+            }
+            if (!anyCandidates) return 2;
+            return failed ? 1 : 0;
+        }
+
+        ProfileWarmResult single;
+        if (!string.IsNullOrWhiteSpace(folder))
+            single = ProfileWarmer.WarmFolder(router, folder, options);
+        else
+            single = ProfileWarmer.WarmProcess(router, process ?? "", options);
+
+        PrintWarmResult(single);
+        if (!single.Ok) return 1;
+        if (single.NoCandidates) return 2;
+        return 0;
+    }
+
+    private static void PrintWarmResult(ProfileWarmResult result)
+    {
+        if (!result.Ok)
+        {
+            Console.Error.WriteLine("预热失败：" + result.Error);
+            return;
+        }
+
+        var label = result.Dimension switch
+        {
+            ProfileDimension.Process => $"进程 {result.Target}",
+            ProfileDimension.Folder => $"文件夹 {result.Target}",
+            _ => "目标",
+        };
+        Console.WriteLine($"== 按画像预热 {label} ==");
+        if (result.NoCandidates)
+        {
+            Console.WriteLine(result.FilesMatched == 0 ? "画像中没有匹配的记录。" : "没有可预热的文件。");
+            return;
+        }
+        Console.WriteLine($"文件：匹配 {result.FilesMatched}，本次计划 {result.FilesPlanned}，预热 {result.FilesWarmed}（整文件/热块）");
+        Console.WriteLine($"跳过文件：已缓存 {result.FilesSkippedCached} | 已更新 {result.FilesSkippedUpdated} | 缺失 {result.FilesSkippedMissing}" +
+                          $" | 离线 {result.FilesSkippedOffline} | 空文件 {result.FilesSkippedEmpty} | 无热块 {result.FilesSkippedNoBlocks}");
+        Console.WriteLine($"热块：计划 {result.BlocksPlanned} | 本次预热 {result.BlocksWarmed} | 已缓存 {result.BlocksSkippedCached} | 失败 {result.BlocksFailed}");
+        Console.WriteLine($"读取 {CacheStatsSnapshot.FormatSize(result.Bytes)} | 用时 {result.ElapsedMs} ms" +
+                          (result.Canceled ? " | 已取消（已完成部分有效）" : ""));
+    }
+
+    private static string SafeFileToken(string text, int maxLength)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var builder = new StringBuilder();
+        foreach (var ch in text.Trim('\\', '/'))
+        {
+            if (ch is '\\' or '/') builder.Append('_');
+            else if (Array.IndexOf(invalid, ch) >= 0) builder.Append('_');
+            else builder.Append(ch);
+            if (builder.Length >= maxLength) break;
+        }
+        var token = builder.ToString().Trim('_', '.', ' ');
+        return token.Length == 0 ? "target" : token;
     }
 
     private static int ProfileList(ProfileRecorder recorder)
@@ -613,7 +865,7 @@ internal static class Program
                           $" | 分布 <25%:{dist[0]} 25~50%:{dist[1]} 50~80%:{dist[2]} ≥80%:{dist[3]}");
         Console.WriteLine($"当前全局块大小 {advice.CurrentBlockSizeKb} KB | 建议：{advice.Message}");
         if (advice.SuggestedBlockSizeKb is { } suggested)
-            Console.WriteLine($"-> 推荐块大小：{suggested} KB（0.4.0 只建议，不自动修改；可在界面或配置中手动调整）");
+            Console.WriteLine($"-> 推荐块大小：{suggested} KB（只建议，不自动修改；可在界面或配置中手动调整）");
     }
 
     private static string Trim(string text, int max) => text.Length <= max ? text : text[..(max - 1)] + "…";
@@ -626,6 +878,9 @@ internal static class Program
   nascache profile folder <虚拟路径> [--top N]
   nascache profile process <exe名> [--top N]
   nascache profile advise [--folder=<路径> | --process=<exe名>]
+  nascache profile export --overall|--folder=<路径>|--process=<exe名> [--out=<文件>]
+  nascache profile import <文件.ncp.jsonl> [--dry-run]
+  nascache profile warm --folder=<路径>|--process=<exe名>|--targets [--top N]
   nascache profile clear --all|--folder=<路径>|--process=<exe名> --yes
 """);
     }
@@ -654,7 +909,7 @@ internal static class Program
   nascache purge   [选项]           清空所有后端的 SSD 缓存
   nascache prune   [--apply]        清理缓存根下已不属于当前后端的子目录（默认只列出）
   nascache rebuild [选项]           从后端实际内容重建索引
-  nascache profile <子命令> [选项]  访问画像：list / folder / process / advise / clear
+  nascache profile <子命令> [选项]  访问画像：list / folder / process / advise / export / import / warm / clear
   nascache init    [选项]           生成默认池配置
 
 选项:
