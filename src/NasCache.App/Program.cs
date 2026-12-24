@@ -8,7 +8,7 @@ namespace NasCache.App;
 internal static class Program
 {
     private const string ProductName = "NasCache";
-    private const string ProductVersion = "v0.4.1";
+    private const string ProductVersion = "v0.4.2";
     private const string DefaultConfigName = "nascache.json";
 
     private static readonly HashSet<string> Commands = new(StringComparer.OrdinalIgnoreCase)
@@ -451,7 +451,7 @@ internal static class Program
         return 0;
     }
 
-    /// <summary>访问画像：查看整体/文件夹/进程、块大小建议、清空（不含导出导入，导出导入属于 0.4.1）。</summary>
+    /// <summary>访问画像：查看整体/文件夹/进程、块大小建议、清空（不含导出导入，导出导入属于 0.4.1+）。</summary>
     private static int Profile(CliArgs cli)
     {
         var action = (cli.Positional.FirstOrDefault() ?? "list").ToLowerInvariant();

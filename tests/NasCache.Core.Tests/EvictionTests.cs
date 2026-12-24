@@ -141,7 +141,8 @@ public sealed class EvictionTests : IDisposable
             WarmChunk(engine, "\\big.rpf", bigBackend, big);
 
             WaitFor(() => engine.CachedFileCount == 0 && engine.CachedChunkCount == 1 &&
-                          engine.CachedBytes + engine.CachedChunkBytes <= options.SsdCacheSizeBytes,
+                          engine.CachedBytes + engine.CachedChunkBytes <= options.SsdCacheSizeBytes &&
+                          engine.Stats.Evictions > 0,
                 "超出上限后淘汰更旧的整文件，保留更新的块");
             Assert.Equal(0, engine.CachedFileCount);
             Assert.Equal(1, engine.CachedChunkCount);
@@ -166,7 +167,8 @@ public sealed class EvictionTests : IDisposable
             WarmWholeFile(engine, "\\small.dat", smallBackend, small);
 
             WaitFor(() => engine.CachedChunkCount == 0 && engine.CachedFileCount == 1 &&
-                          engine.CachedBytes + engine.CachedChunkBytes <= options.SsdCacheSizeBytes,
+                          engine.CachedBytes + engine.CachedChunkBytes <= options.SsdCacheSizeBytes &&
+                          engine.Stats.Evictions > 0,
                 "超出上限后淘汰更旧的块，保留更新的整文件");
             Assert.Equal(1, engine.CachedFileCount);
             Assert.Equal(0, engine.CachedChunkCount);

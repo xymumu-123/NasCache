@@ -45,7 +45,8 @@ public sealed class MainForm : Form
     // ---- 访问画像 ----
     private readonly CheckBox _chkProfileEnabled = new();
     private readonly Label _lblProfileInfo = new();
-    private readonly Label _lblProfileSummary = new();
+    private readonly ProfileOverviewPanel _profileOverview = new();
+    private readonly ToolTip _profileOverviewTip = new();
     private readonly ComboBox _cboProfileDim = new();
     private readonly ComboBox _cboProfileTarget = new();
     private readonly ListView _lstProfileFiles = new();
@@ -64,13 +65,13 @@ public sealed class MainForm : Form
     private bool _profileWarming;
     private bool _profileImporting;
     private bool _loadingProfileTargets;
-    private TableLayoutPanel? _profileRoot;
     private TabPage? _profilePage;
     private TabControl? _tabs;
     private int _profileTick;
     private bool _profileRefreshing;
     private string? _profileSelectedPath;
     private ProfileDimension _lastProfileDim;
+    private double _profileHeatMax;
 
     // ---- 一致性 ----
     private readonly CheckBox _chkValidateOnOpen = new();
@@ -105,8 +106,6 @@ public sealed class MainForm : Form
     private readonly Button _btnApply = new();
     private readonly Label _lblDirty = new();
     private readonly Button _btnUnmount = new();
-    private readonly Button _btnWarm = new();
-    private readonly Button _btnWarmCancel = new();
     private readonly Button _btnRemoveBackend = new();
     private readonly Button _btnToggleReadOnly = new();
     private readonly Button _btnLogToggle = new();
@@ -125,7 +124,6 @@ public sealed class MainForm : Form
     private PoolOptions? _activePool;
     private PoolOptions _pool = new();
     private CacheOptions _options = new();
-    private CancellationTokenSource? _warmCts;
     private CancellationTokenSource? _fillCts;
     private string? _fillStatus;
     private UiPrefs _prefs = new();
@@ -320,14 +318,12 @@ public sealed class MainForm : Form
             RowCount = 8,
             Padding = new Padding(10, 3, 10, 3),
         };
-        _profileRoot = root;
-        root.SizeChanged += (_, _) => ResizeProfileSummary();
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 220F));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 148F));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 100F));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 110F));
@@ -466,31 +462,42 @@ public sealed class MainForm : Form
         warmBar.Controls.Add(_lblProfileWarmStatus);
         root.Controls.Add(warmBar, 0, 3);
 
-        // 第 4 行：汇总与块大小建议（只建议，不自动修改）
-        _lblProfileSummary.AutoSize = true;
-        _lblProfileSummary.Dock = DockStyle.Fill;
-        _lblProfileSummary.BorderStyle = BorderStyle.FixedSingle;
-        _lblProfileSummary.BackColor = Color.FromArgb(250, 250, 250);
-        _lblProfileSummary.Padding = new Padding(8, 4, 8, 4);
-        _lblProfileSummary.Text = "挂载并产生真实读取后，这里显示读取参数、块缓存利用率与块大小建议。";
-        _lblProfileSummary.Margin = new Padding(0, 2, 0, 6);
-        root.Controls.Add(_lblProfileSummary, 0, 4);
+        // 第 4 行：可视化概览（KPI 卡片 + 块利用率/分布 + 请求直方图 + 块大小建议）
+        _profileOverview.Dock = DockStyle.Fill;
+        _profileOverview.Margin = new Padding(0, 2, 0, 6);
+        _profileOverview.ShowPlaceholder("挂载并产生真实读取后，这里显示读取参数、块缓存利用率与块大小建议。");
+        _profileOverviewTip.AutoPopDelay = 30000;
+        _profileOverviewTip.InitialDelay = 350;
+        _profileOverviewTip.ReshowDelay = 100;
+        _profileOverviewTip.ShowAlways = true;
+        _profileOverviewTip.SetToolTip(_profileOverview,
+            "块利用率：有效覆盖字节 ÷ 样本块总字节（按块字节加权）；只统计有块记录的大文件，整文件缓存的小文件不参与。\r\n" +
+            "利用率分布：样本块按利用率分档的块数占比（<25% / 25~50% / 50~80% / ≥80%）。\r\n" +
+            "读取请求分布：读取大小 6 档直方图；常见请求为累计次数过半所在档的上界，平均请求为各档代表值加权。\r\n" +
+            "读取模式：顺序读取次数与随机读取次数的比例。\r\n" +
+            "块大小建议：只给建议，不自动修改。");
+        root.Controls.Add(_profileOverview, 0, 4);
 
         // 第 5 行：文件 Top
         _lstProfileFiles.Dock = DockStyle.Fill;
         _lstProfileFiles.View = View.Details;
         _lstProfileFiles.FullRowSelect = true;
-        _lstProfileFiles.GridLines = true;
+        _lstProfileFiles.GridLines = false;
         _lstProfileFiles.HideSelection = false;
         _lstProfileFiles.MultiSelect = false;
-        _lstProfileFiles.Columns.Add("热度", 70, HorizontalAlignment.Right);
-        _lstProfileFiles.Columns.Add("路径", 270);
+        _lstProfileFiles.ShowItemToolTips = true;
+        _lstProfileFiles.Columns.Add("热度", 78, HorizontalAlignment.Right);
+        _lstProfileFiles.Columns.Add("路径", 262);
         _lstProfileFiles.Columns.Add("打开", 56, HorizontalAlignment.Right);
         _lstProfileFiles.Columns.Add("读取次数", 72, HorizontalAlignment.Right);
         _lstProfileFiles.Columns.Add("读取量", 80, HorizontalAlignment.Right);
         _lstProfileFiles.Columns.Add("平均利用率", 84, HorizontalAlignment.Right);
         _lstProfileFiles.Columns.Add("块数", 56, HorizontalAlignment.Right);
         _lstProfileFiles.Columns.Add("最后读取", 130);
+        _lstProfileFiles.OwnerDraw = true;
+        _lstProfileFiles.DrawColumnHeader += (_, e) => e.DrawDefault = true;
+        _lstProfileFiles.DrawItem += OnProfileFileDrawItem;
+        _lstProfileFiles.DrawSubItem += OnProfileFileDrawSubItem;
         _lstProfileFiles.SelectedIndexChanged += (_, _) => LoadSelectedProfileBlocks();
         root.Controls.Add(_lstProfileFiles, 0, 5);
 
@@ -539,7 +546,7 @@ public sealed class MainForm : Form
         targetPanel.Controls.Add(new Label
         {
             AutoSize = true,
-            Text = "已保存的画像目标（勾选 = 纳入“预热已启用目标”；独立块大小 0.4.2+ 生效）：",
+            Text = "已保存的画像目标（勾选 = 纳入“预热已启用目标”；独立块大小后续版本生效）：",
         }, 0, 0);
         _lstProfileTargets.Dock = DockStyle.Fill;
         _lstProfileTargets.IntegralHeight = false;
@@ -550,20 +557,6 @@ public sealed class MainForm : Form
 
         page.Controls.Add(root);
         return page;
-    }
-
-    private void ResizeProfileSummary()
-    {
-        if (_profileRoot == null) return;
-        var width = Math.Max(240, _profileRoot.ClientSize.Width - 22);
-        if (_lblProfileSummary.MaximumSize.Width == width) return;
-        _lblProfileSummary.MaximumSize = new Size(width, 0);
-    }
-
-    private void SetProfileSummary(string text)
-    {
-        ResizeProfileSummary();
-        _lblProfileSummary.Text = text;
     }
 
     private ProfileRecorder? ActiveProfile => _router?.Profile;
@@ -703,7 +696,7 @@ public sealed class MainForm : Form
             var target = dim == ProfileDimension.Overall ? string.Empty : (_cboProfileTarget.Text ?? string.Empty).Trim();
             if (dim != ProfileDimension.Overall && target.Length == 0)
             {
-                SetProfileSummary(dim == ProfileDimension.Folder
+                _profileOverview.ShowPlaceholder(dim == ProfileDimension.Folder
                     ? "请选择或输入一个文件夹路径（如 \\SteamLibrary\\SomeGame），再点击查询。"
                     : "请选择一个已记录的进程名（如 game.exe），再点击查询。");
                 _lstProfileFiles.Items.Clear();
@@ -713,45 +706,43 @@ public sealed class MainForm : Form
             }
 
             var view = profile.Query(dim, dim == ProfileDimension.Overall ? null : target, 100);
-            var util = view.Utilization;
-            var advice = view.Advice;
-            var dist = util.UtilizationDistribution;
             var label = dim switch
             {
                 ProfileDimension.Folder => $"文件夹 {view.Target}",
                 ProfileDimension.Process => $"进程 {view.Target}",
                 _ => "整体",
             };
+            _profileOverview.ShowData(view, label);
 
-            var text = $"{label} ｜ 文件 {view.MatchingFiles}/{view.TotalFiles} ｜ 块 {view.MatchingBlocks}" +
-                       $" ｜ 打开 {view.OpenCount} ｜ 读取 {view.ReadOps} 次 / {CacheStatsSnapshot.FormatSize(view.ReadBytes)}\r\n" +
-                       $"全局块大小 {advice.CurrentBlockSizeKb} KB ｜ 加权利用率 {util.WeightedUtilization:P1}" +
-                       $"（样本 {util.SampleBlocks} 块 / {CacheStatsSnapshot.FormatSize(util.SampleBytes)}，有效覆盖 {CacheStatsSnapshot.FormatSize(util.UsefulBytes)}）" +
-                       $" ｜ 分布 <25%:{dist[0]} 25~50%:{dist[1]} 50~80%:{dist[2]} ≥80%:{dist[3]}\r\n" +
-                       $"常见请求 {CacheStatsSnapshot.FormatSize(advice.CommonRequestBytes)} ｜ 平均请求 {CacheStatsSnapshot.FormatSize(util.AverageRequestBytes)}" +
-                       $" ｜ 顺序 {util.SequentialOps} / 随机 {util.RandomOps}" +
-                       $" ｜ 最后读取 {BlockSizeAdvisor.FormatTime(view.LastReadSec)}\r\n" +
-                       $"建议：{advice.Message}";
-            if (advice.SuggestedBlockSizeKb is { } suggested)
-                text += $"；推荐块大小 {suggested} KB，可在「缓存策略」页手动调整";
-            SetProfileSummary(text);
-
-            _profileSelectedPath = _lstProfileFiles.SelectedItems.Count > 0
-                ? _lstProfileFiles.SelectedItems[0].Tag as string
+            _profileSelectedPath = _lstProfileFiles.SelectedItems.Count > 0 &&
+                                   _lstProfileFiles.SelectedItems[0].Tag is ProfileFileRow selected
+                ? selected.Path
                 : null;
+            double heatMax = 0;
+            foreach (var row in view.TopFiles)
+            {
+                if (row.Heat > heatMax) heatMax = row.Heat;
+            }
+            _profileHeatMax = heatMax;
+
             _lstProfileFiles.BeginUpdate();
             _lstProfileFiles.Items.Clear();
             foreach (var row in view.TopFiles)
             {
+                var hasBlocks = row.BlockCount > 0;
                 var item = new ListViewItem(row.Heat.ToString("0.##"));
                 item.SubItems.Add(row.Path);
                 item.SubItems.Add(row.OpenCount.ToString());
                 item.SubItems.Add(row.ReadOps.ToString());
                 item.SubItems.Add(CacheStatsSnapshot.FormatSize(row.ReadBytes));
-                item.SubItems.Add(row.AvgUtilization.ToString("P0"));
-                item.SubItems.Add(row.BlockCount.ToString());
+                item.SubItems.Add(hasBlocks ? row.AvgUtilization.ToString("P0") : "—");
+                item.SubItems.Add(hasBlocks ? row.BlockCount.ToString() : "—");
                 item.SubItems.Add(BlockSizeAdvisor.FormatTime(row.LastReadSec));
-                item.Tag = row.Path;
+                item.Tag = row;
+                item.ToolTipText = $"{row.Path}\r\n热度 {row.Heat:0.##}：按打开次数计分（新近每次打开 +1，14 天半衰期）" +
+                                   (hasBlocks
+                                       ? $"\r\n平均利用率 {row.AvgUtilization:P1}（{row.BlockCount} 块）"
+                                       : "\r\n无块级记录：整文件缓存的小文件，或只被顺序读取过");
                 _lstProfileFiles.Items.Add(item);
             }
             _lstProfileFiles.EndUpdate();
@@ -760,7 +751,8 @@ public sealed class MainForm : Form
             {
                 foreach (ListViewItem item in _lstProfileFiles.Items)
                 {
-                    if (item.Tag is string path && string.Equals(path, _profileSelectedPath, StringComparison.OrdinalIgnoreCase))
+                    if (item.Tag is ProfileFileRow row &&
+                        string.Equals(row.Path, _profileSelectedPath, StringComparison.OrdinalIgnoreCase))
                     {
                         item.Selected = true;
                         item.EnsureVisible();
@@ -793,14 +785,22 @@ public sealed class MainForm : Form
         if (_profileRefreshing) return;
         var profile = ActiveProfile;
         if (profile == null || _lstProfileFiles.SelectedItems.Count == 0) return;
-        if (_lstProfileFiles.SelectedItems[0].Tag is not string path) return;
+        if (_lstProfileFiles.SelectedItems[0].Tag is not ProfileFileRow selectedRow) return;
+        var path = selectedRow.Path;
 
         try
         {
             var rows = profile.GetBlockRows(path, 200);
-            _lblProfileBlocks.Text = $"热块列表：{path}（最热 {rows.Count} 块，按热度排序）";
             _lstProfileBlocks.BeginUpdate();
             _lstProfileBlocks.Items.Clear();
+            if (rows.Count == 0)
+            {
+                _lblProfileBlocks.Text = $"热块列表：{path}（该文件没有块级记录：整文件缓存的小文件，或只被顺序读取过）";
+                _lstProfileBlocks.EndUpdate();
+                return;
+            }
+
+            _lblProfileBlocks.Text = $"热块列表：{path}（最热 {rows.Count} 块，按热度排序）";
             foreach (var block in rows)
             {
                 var item = new ListViewItem(block.Index.ToString());
@@ -820,6 +820,81 @@ public sealed class MainForm : Form
             AppendLog($"读取热块失败：{ex.Message}");
         }
     }
+
+    // ---- 文件列表自绘：热度列（对数相对条）与平均利用率列（利用率条）----
+
+    private void OnProfileFileDrawItem(object? sender, DrawListViewItemEventArgs e)
+    {
+        var selected = e.Item != null && e.Item.Selected;
+        using var bg = new SolidBrush(selected ? SystemColors.Highlight : _lstProfileFiles.BackColor);
+        e.Graphics.FillRectangle(bg, e.Bounds);
+        using var line = new Pen(Color.FromArgb(236, 239, 243));
+        e.Graphics.DrawLine(line, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+    }
+
+    private void OnProfileFileDrawSubItem(object? sender, DrawListViewSubItemEventArgs e)
+    {
+        var row = e.Item?.Tag as ProfileFileRow;
+        if (row == null || (e.ColumnIndex != 0 && e.ColumnIndex != 5))
+        {
+            e.DrawDefault = true;
+            return;
+        }
+
+        var g = e.Graphics;
+        var bounds = e.Bounds;
+        var selected = e.Item!.Selected;
+        using (var bg = new SolidBrush(selected ? SystemColors.Highlight : _lstProfileFiles.BackColor))
+            g.FillRectangle(bg, bounds);
+        var foreground = selected ? SystemColors.HighlightText : _lstProfileFiles.ForeColor;
+        var textRect = new Rectangle(bounds.X + 2, bounds.Y, Math.Max(4, bounds.Width - 4), Math.Max(10, bounds.Height - 5));
+
+        if (e.ColumnIndex == 0)
+        {
+            TextRenderer.DrawText(g, row.Heat.ToString("0.##"), _lstProfileFiles.Font, textRect, foreground,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            DrawProfileCellBar(g, bounds, HeatBarFraction(row.Heat), selected, Color.FromArgb(31, 111, 181));
+        }
+        else
+        {
+            var hasBlocks = row.BlockCount > 0;
+            TextRenderer.DrawText(g, hasBlocks ? row.AvgUtilization.ToString("P0") : "—", _lstProfileFiles.Font, textRect, foreground,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            if (hasBlocks)
+                DrawProfileCellBar(g, bounds, Math.Clamp(row.AvgUtilization, 0, 1), selected, UtilBarColor(row.AvgUtilization));
+        }
+
+        using var line = new Pen(Color.FromArgb(236, 239, 243));
+        g.DrawLine(line, bounds.Left, bounds.Bottom - 1, bounds.Right - 1, bounds.Bottom - 1);
+    }
+
+    private double HeatBarFraction(double heat)
+    {
+        if (heat <= 0 || _profileHeatMax <= 0) return 0;
+        // 对数刻度：避免一个超大热度把其余行全部压成看不见。
+        return Math.Clamp(Math.Log10(1 + heat) / Math.Log10(1 + _profileHeatMax), 0, 1);
+    }
+
+    private static void DrawProfileCellBar(Graphics g, Rectangle bounds, double fraction, bool selected, Color color)
+    {
+        fraction = Math.Clamp(fraction, 0, 1);
+        var trackRect = new Rectangle(bounds.X + 5, Math.Max(bounds.Y, bounds.Bottom - 5), Math.Max(4, bounds.Width - 10), 3);
+        using var track = new SolidBrush(selected ? Color.FromArgb(110, 255, 255, 255) : Color.FromArgb(232, 236, 241));
+        g.FillRectangle(track, trackRect);
+        if (fraction <= 0) return;
+        var width = (int)Math.Round(trackRect.Width * fraction);
+        if (width < 2) width = 2;
+        using var fill = new SolidBrush(selected ? Color.White : color);
+        g.FillRectangle(fill, trackRect.X, trackRect.Y, Math.Min(trackRect.Width, width), trackRect.Height);
+    }
+
+    private static Color UtilBarColor(double utilization) => utilization < 0.25
+        ? Color.FromArgb(214, 84, 84)
+        : utilization < 0.50
+            ? Color.FromArgb(224, 148, 42)
+            : utilization < 0.80
+                ? Color.FromArgb(74, 134, 209)
+                : Color.FromArgb(64, 158, 106);
 
     private void SaveCurrentProfileTarget(bool folder)
     {
@@ -855,7 +930,7 @@ public sealed class MainForm : Form
         SavePool();
         RefreshProfileTargetsList();
         RefreshDirtyUi();
-        AppendLog($"已保存画像目标：{(folder ? "文件夹" : "进程")} {target.Target}（默认勾选启用，可用于“预热已启用目标”；独立块大小 0.4.2+ 生效）");
+        AppendLog($"已保存画像目标：{(folder ? "文件夹" : "进程")} {target.Target}（默认勾选启用，可用于“预热已启用目标”；独立块大小后续版本生效）");
     }
 
     private void ExportProfileFromUi()
@@ -1197,7 +1272,7 @@ public sealed class MainForm : Form
             _profileSelectedPath = null;
             _lstProfileFiles.Items.Clear();
             _lstProfileBlocks.Items.Clear();
-            SetProfileSummary("访问画像已清空。");
+            _profileOverview.ShowPlaceholder("访问画像已清空。");
             RefreshProfileOverview();
             AppendLog("访问画像已清空。");
         }
@@ -1270,17 +1345,6 @@ public sealed class MainForm : Form
         var btnPurge = new Button { Text = "清空缓存", Size = new Size(96, 32) };
         btnPurge.Click += (_, _) => PurgeCache();
         bar.Controls.Add(btnPurge);
-
-        _btnWarm.Text = "预热目录...";
-        _btnWarm.Size = new Size(116, 32);
-        _btnWarm.Click += (_, _) => WarmDirectory();
-        bar.Controls.Add(_btnWarm);
-
-        _btnWarmCancel.Text = "停止预热";
-        _btnWarmCancel.Size = new Size(88, 32);
-        _btnWarmCancel.Visible = false;
-        _btnWarmCancel.Click += (_, _) => _warmCts?.Cancel();
-        bar.Controls.Add(_btnWarmCancel);
 
         _btnLogToggle.Text = "显示日志";
         _btnLogToggle.Size = new Size(96, 32);
@@ -2829,7 +2893,6 @@ public sealed class MainForm : Form
 
     private void Unmount()
     {
-        try { _warmCts?.Cancel(); } catch { /* ignore */ }
         try { _fillCts?.Cancel(); } catch { /* ignore */ }
         _fillCts = null;
         _fillStatus = null;
@@ -3133,8 +3196,6 @@ public sealed class MainForm : Form
         var mounted = _instance != null;
         _btnMount.Text = mounted ? "重新挂载" : "挂载";
         _btnUnmount.Enabled = mounted;
-        _btnWarm.Enabled = mounted && _warmCts == null;
-        _btnWarmCancel.Visible = _warmCts != null;
 
         var hasSelection = SelectedBackend() != null;
         _btnRemoveBackend.Enabled = hasSelection && !mounted;
@@ -3299,7 +3360,6 @@ public sealed class MainForm : Form
 
         _closing = true;
         _timer.Stop();
-        try { _warmCts?.Cancel(); } catch { /* ignore */ }
         try { _profileWarmCts?.Cancel(); } catch { /* ignore */ }
         Unmount();
 
@@ -3311,7 +3371,7 @@ public sealed class MainForm : Form
         }
     }
 
-    // ================= 托盘 / 自启 / 预热 =================
+    // ================= 托盘 / 自启 =================
 
     private void SetupTray()
     {
@@ -3413,127 +3473,6 @@ public sealed class MainForm : Form
                   (result.AbortReason != null ? $"，已放弃：{result.AbortReason}" : string.Empty));
     }
 
-    private void WarmDirectory()    {
-        if (_router == null || _activePool == null)
-        {
-            MessageBox.Show(this, "请先挂载虚拟盘，然后再预热目录。", "提示",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
-        var root = _activePool.MountPoint + "\\";
-        var initial = root;
-        if (!string.IsNullOrWhiteSpace(_prefs.LastWarmPath))
-        {
-            var candidate = Path.Combine(root, _prefs.LastWarmPath);
-            if (Directory.Exists(candidate)) initial = candidate;
-        }
-
-        using var dialog = new FolderBrowserDialog
-        {
-            Description = $"选择要预热的目录（在 {_activePool.MountPoint}\\ 虚拟盘内选择）",
-            UseDescriptionForTitle = true,
-            ShowNewFolderButton = false,
-            SelectedPath = initial,
-        };
-        if (dialog.ShowDialog(this) != DialogResult.OK) return;
-
-        var selected = dialog.SelectedPath;
-        if (!selected.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-        {
-            ShowHint("提示", $"请在 {_activePool.MountPoint}\\ 虚拟盘内选择目录（虚拟机外的路径没有缓存可预热）。");
-            return;
-        }
-
-        var virtualPath = selected[root.Length..];
-        _prefs.LastWarmPath = virtualPath.TrimStart('\\');
-        _prefs.Save();
-
-        var router = _router;
-        var rel = PoolRouter.ToRelative(virtualPath);
-        var records = router.Index.FilesUnder(rel);
-        if (records.Count == 0)
-        {
-            MessageBox.Show(this, "该目录下没有可预热的文件（索引里还没有登记）。", "提示",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
-        var cts = new CancellationTokenSource();
-        _warmCts = cts;
-        UpdateButtons();
-        AppendLog($"开始预热 {selected}（{records.Count} 个文件，后台进行）");
-
-        Task.Run(() =>
-        {
-            try
-            {
-                var buffer = new byte[256 * 1024];
-                long bytes = 0, files = 0, skipped = 0;
-                var started = DateTime.UtcNow;
-                var lastReport = started;
-
-                foreach (var record in records)
-                {
-                    if (cts.IsCancellationRequested) break;
-                    try
-                    {
-                        using var handle = router.OpenRead(record.RelativePath);
-                        long offset = 0;
-                        while (true)
-                        {
-                            var read = handle.Read(offset, buffer, buffer.Length);
-                            if (read <= 0) break;
-                            offset += read;
-                        }
-                        bytes += handle.Length;
-                        files++;
-                    }
-                    catch (PoolException)
-                    {
-                        skipped++;
-                    }
-                    catch (IOException)
-                    {
-                        skipped++;
-                    }
-
-                    var now = DateTime.UtcNow;
-                    if ((now - lastReport).TotalMilliseconds < 500) continue;
-                    lastReport = now;
-                    var progress = $"预热中 {files}/{records.Count}，{CacheStatsSnapshot.FormatSize(bytes)}";
-                    SafeInvoke(() => AppendLog(progress));
-                }
-
-                var elapsed = DateTime.UtcNow - started;
-                var skippedText = skipped > 0 ? $"，跳过 {skipped} 个" : string.Empty;
-                SafeInvoke(() => AppendLog(
-                    $"预热完成：{files} 个文件，{CacheStatsSnapshot.FormatSize(bytes)}{skippedText}，用时 {elapsed:mm\\:ss}"));
-            }
-            catch (OperationCanceledException)
-            {
-                SafeInvoke(() => AppendLog("预热已停止。"));
-            }
-            catch (Exception ex)
-            {
-                SafeInvoke(() => AppendLog("预热失败：" + ex.Message));
-            }
-            finally
-            {
-                SafeInvoke(() =>
-                {
-                    if (ReferenceEquals(_warmCts, cts))
-                    {
-                        _warmCts = null;
-                        cts.Dispose();
-                    }
-
-                    UpdateButtons();
-                });
-            }
-        });
-    }
-
     private static bool SetAutoStart(bool enable, out string error)
     {
         error = string.Empty;
@@ -3588,7 +3527,6 @@ public sealed class MainForm : Form
     {
         public bool MinimizeToTray { get; set; } = true;
         public bool AutoStart { get; set; }
-        public string? LastWarmPath { get; set; }
 
         /// <summary>「提示类弹窗不再重复提醒」的总开关：只影响信息性提示，可被拒绝的校验永不休眠。</summary>
         public bool SuppressHints { get; set; }

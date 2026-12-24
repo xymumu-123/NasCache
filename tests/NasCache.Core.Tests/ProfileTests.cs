@@ -205,6 +205,7 @@ public sealed class ProfileTests : IDisposable
         var fewAdvice = BlockSizeAdvisor.Advise(fewUtil, 256, options, few);
         Assert.False(fewAdvice.HasEnoughSamples);
         Assert.Null(fewAdvice.SuggestedBlockSizeKb);
+        Assert.Equal(options.AdviseUtilizationThreshold, fewAdvice.UtilizationThreshold);
 
         // 低利用率 + 小请求：256KB 块每次只覆盖 2 个 4KB 页 → 3.1%，建议调小
         var low = Enumerable.Range(0, 200).Select(i => MakeBlock(i, blockSize, 8192)).ToList();

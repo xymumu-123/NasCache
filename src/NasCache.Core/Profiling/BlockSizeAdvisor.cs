@@ -59,6 +59,9 @@ public sealed class BlockSizeAdvice
     public int? SuggestedBlockSizeKb { get; set; }
     public long CommonRequestBytes { get; set; }
     public double WeightedUtilization { get; set; }
+
+    /// <summary>本次评估采用的「利用率偏低」阈值（来自画像选项），供界面画阈值刻度线。</summary>
+    public double UtilizationThreshold { get; set; }
     public int SampleBlocks { get; set; }
     public long SampleBytes { get; set; }
     public string Message { get; set; } = "";
@@ -185,6 +188,7 @@ public static class BlockSizeAdvisor
             SampleBlocks = util.SampleBlocks,
             SampleBytes = util.SampleBytes,
             CommonRequestBytes = ProfileHistogram.CommonRequestBytes(util.RequestHistogram),
+            UtilizationThreshold = options.AdviseUtilizationThreshold,
         };
 
         if (!util.HasEnoughSamples(options))
