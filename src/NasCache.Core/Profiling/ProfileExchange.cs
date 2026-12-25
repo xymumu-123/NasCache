@@ -11,7 +11,7 @@ public static class ProfileExchangeFormat
     public const long MaxFileBytes = 256L * 1024 * 1024;
 
     /// <summary>导出版本号（与程序版本保持一致）。</summary>
-    public const string AppVersion = "0.4.2";
+    public const string AppVersion = "0.5.0";
 
     /// <summary>导入时“超过该天数”的记录热度清零。</summary>
     public const int StaleImportDays = 90;

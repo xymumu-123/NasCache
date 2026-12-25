@@ -466,4 +466,145 @@ public sealed class ProfileWarmTests : IDisposable
             "两文件整文件缓存写入");
         Assert.Equal(2, engine.CachedFileCount);
     }
+
+    [Fact]
+    public void ComputeSwitchBudget_CombinesSsdLimitAndFreeSpace()
+    {
+        const long gb = 1024L * 1024 * 1024;
+        Assert.Equal((long)(10 * gb * ProfileWarmer.SwitchBudgetRatio), ProfileWarmer.ComputeSwitchBudget(10 * gb, 100 * gb));
+        Assert.Equal((long)(4 * gb * ProfileWarmer.FreeSpaceBudgetRatio), ProfileWarmer.ComputeSwitchBudget(10 * gb, 4 * gb));
+        Assert.Equal((long)(10 * gb * ProfileWarmer.FreeSpaceBudgetRatio), ProfileWarmer.ComputeSwitchBudget(long.MaxValue, 10 * gb));
+        Assert.Equal(long.MaxValue, ProfileWarmer.ComputeSwitchBudget(0, null));
+        Assert.Equal(0, ProfileWarmer.ComputeSwitchBudget(10 * gb, 0));
+        Assert.Equal((long)(10 * gb * ProfileWarmer.SwitchBudgetRatio), ProfileWarmer.ComputeSwitchBudget(10 * gb, -5));
+    }
+
+    private static bool HasChunkCached(CacheEngine engine, string relativePath, int index)
+    {
+        var field = typeof(CacheEngine).GetField("_chunks", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var store = (ChunkCacheStore)field.GetValue(engine)!;
+        return store.HasChunk(relativePath, index);
+    }
+
+    [Fact]
+    public void Warm_BudgetOrdersBlocksByHeatAndSkipsOverflow()
+    {
+        const int chunk = 64 * 1024;
+        var heats = new[] { 1, 8, 2, 7, 3, 6, 4, 5 };
+        var length = heats.Length * chunk;
+        var (_, info) = WriteBackendFile(@"game\big.bin", Bytes(length, 77));
+
+        using var router = NewRouter(NewOptions());
+        var profile = router.Profile!;
+        for (var i = 0; i < heats.Length; i++)
+        {
+            for (var n = 0; n < heats[i]; n++)
+            {
+                profile.RecordBlockRead(@"\game\big.bin", "game.exe", info.Length, info.LastWriteTimeUtc.Ticks, i, chunk, 0, 4096);
+            }
+        }
+
+        var engine = router.Backends[0].Engine;
+        var backendId = router.Backends[0].Id;
+        var result = ProfileWarmer.WarmFolder(router, @"\game", new ProfileWarmOptions
+        {
+            BackendByteBudgets = new Dictionary<string, long> { [backendId] = 3L * chunk },
+        });
+
+        Assert.True(result.Ok, result.Error);
+        Assert.Equal(1, result.FilesMatched);
+        Assert.Equal(8, result.BlocksPlanned);
+        Assert.Equal(3, result.BlocksWarmed);
+        Assert.Equal(5, result.BlocksSkippedBudget);
+        Assert.True(result.BudgetLimited);
+        Assert.Equal(3L * chunk, result.Bytes);
+        WaitFor(() => engine.CachedChunkCount == 3, "预算内 3 个块落盘");
+
+        // 热度最高的三块：1（热度 8）、3（热度 7）、5（热度 6）
+        Assert.True(HasChunkCached(engine, @"game\big.bin", 1));
+        Assert.True(HasChunkCached(engine, @"game\big.bin", 3));
+        Assert.True(HasChunkCached(engine, @"game\big.bin", 5));
+        Assert.False(HasChunkCached(engine, @"game\big.bin", 0));
+        Assert.False(HasChunkCached(engine, @"game\big.bin", 7));
+
+        // 不设预算再补一次：把剩下 5 块补满
+        var rest = ProfileWarmer.WarmFolder(router, @"\game");
+        Assert.Equal(5, rest.BlocksWarmed);
+        Assert.Equal(3, rest.BlocksSkippedCached);
+        WaitFor(() => engine.CachedChunkCount == 8, "补齐后共 8 个块");
+    }
+
+    [Fact]
+    public void Warm_WholeFileBudgetSkipsOversizedFileAndContinuesToSmallerHotFiles()
+    {
+        var (_, f20) = WriteBackendFile(@"game\f20.bin", Bytes(20 * 1024, 1));
+        var (_, f30) = WriteBackendFile(@"game\f30.bin", Bytes(30 * 1024, 2));
+        var (_, f40) = WriteBackendFile(@"game\f40.bin", Bytes(40 * 1024, 3));
+
+        using var router = NewRouter(NewOptions());
+        var profile = router.Profile!;
+        void Record(string path, FileInfo info, int heat)
+        {
+            for (var i = 0; i < heat; i++)
+                profile.RecordFileRead(path, "game.exe", info.Length, info.LastWriteTimeUtc.Ticks, 0, 4096, true, true);
+        }
+        Record(@"\game\f20.bin", f20, 10); // 热度排第三，但最小，最后能塞进剩余预算
+        Record(@"\game\f30.bin", f30, 30); // 热度第一：先写入 30KB
+        Record(@"\game\f40.bin", f40, 20); // 热度第二：30+40>50KB 超预算跳过
+
+        var result = ProfileWarmer.WarmFolder(router, @"\game", new ProfileWarmOptions
+        {
+            BackendByteBudgets = new Dictionary<string, long> { [router.Backends[0].Id] = 50L * 1024 },
+        });
+
+        Assert.True(result.Ok, result.Error);
+        Assert.Equal(3, result.FilesPlanned);
+        Assert.Equal(2, result.FilesWarmed);
+        Assert.Equal(1, result.FilesSkippedBudget);
+        Assert.Equal(50L * 1024, result.Bytes);
+
+        var engine = router.Backends[0].Engine;
+        WaitFor(() => engine.CachedFileCount == 2, "预算内两个小文件写入 SSD");
+        Assert.True(engine.IsFileCached(@"game\f30.bin"));
+        Assert.True(engine.IsFileCached(@"game\f20.bin"));
+        Assert.False(engine.IsFileCached(@"game\f40.bin"));
+    }
+
+    [Fact]
+    public void SwitchScenario_PurgeThenBudgetWarm_SwitchesFromGameAToGameB()
+    {
+        var (_, aInfo) = WriteBackendFile(@"gameA\a1.bin", Bytes(20 * 1024, 11));
+        var (_, b1Info) = WriteBackendFile(@"gameB\b1.bin", Bytes(24 * 1024, 12));
+        var (_, b2Info) = WriteBackendFile(@"gameB\b2.bin", Bytes(16 * 1024, 13));
+
+        using var router = NewRouter(NewOptions());
+        var profile = router.Profile!;
+        profile.RecordFileRead(@"\gameA\a1.bin", "a.exe", aInfo.Length, aInfo.LastWriteTimeUtc.Ticks, 0, 4096, true, true);
+        for (var i = 0; i < 5; i++)
+            profile.RecordFileRead(@"\gameB\b1.bin", "b.exe", b1Info.Length, b1Info.LastWriteTimeUtc.Ticks, 0, 4096, true, true);
+        profile.RecordFileRead(@"\gameB\b2.bin", "b.exe", b2Info.Length, b2Info.LastWriteTimeUtc.Ticks, 0, 4096, true, true);
+
+        // 上次玩的是 A，缓存里是 A 的数据
+        var warmA = ProfileWarmer.WarmFolder(router, @"\gameA");
+        Assert.Equal(1, warmA.FilesWarmed);
+        var engine = router.Backends[0].Engine;
+        WaitFor(() => engine.IsFileCached(@"gameA\a1.bin"), "游戏 A 已在缓存");
+
+        var budgets = ProfileWarmer.ComputeSwitchBudgets(router, _ => 100L << 30);
+        Assert.True(budgets.ContainsKey(router.Backends[0].Id));
+        Assert.Equal((long)(router.Backends[0].CacheOptions.SsdCacheSizeBytes * ProfileWarmer.SwitchBudgetRatio), budgets[router.Backends[0].Id]);
+
+        // 一键预热加速：先清空旧缓存（不动画像），再写 B 的画像
+        var before = Snapshot(profile);
+        foreach (var backend in router.Backends) backend.Engine.Purge();
+        Assert.Equal(0, engine.CachedFileCount);
+        Assert.Equal(0L, engine.CachedBytes);
+
+        var warmB = ProfileWarmer.WarmFolder(router, @"\gameB", new ProfileWarmOptions { BackendByteBudgets = budgets });
+        Assert.True(warmB.Ok, warmB.Error);
+        Assert.Equal(2, warmB.FilesWarmed);
+        WaitFor(() => engine.IsFileCached(@"gameB\b1.bin") && engine.IsFileCached(@"gameB\b2.bin"), "游戏 B 两个文件写入缓存");
+        Assert.False(engine.IsFileCached(@"gameA\a1.bin"));
+        AssertOverviewEqual(before, Snapshot(profile));
+    }
 }

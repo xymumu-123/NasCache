@@ -169,12 +169,19 @@ public sealed class SsdCacheStore
         return entry;
     }
 
-    public bool Remove(string virtualPath, string reason)
+    public List<CacheEntry> SnapshotEntries()
+    {
+        lock (_sync) return _byPath.Values.ToList();
+    }
+
+    public bool Remove(string virtualPath, string reason, long? expectedLength = null, long? expectedLastWriteUtcTicks = null)
     {
         CacheEntry? entry;
         lock (_sync)
         {
             if (!_byPath.TryGetValue(virtualPath, out entry)) return false;
+            if (expectedLength.HasValue && entry.Length != expectedLength.Value) return false;
+            if (expectedLastWriteUtcTicks.HasValue && entry.LastWriteUtcTicks != expectedLastWriteUtcTicks.Value) return false;
             RemoveLocked(entry);
         }
 

@@ -59,10 +59,14 @@ public sealed class MainForm : Form
     private readonly Button _btnProfileImport = new();
     private readonly Button _btnProfileWarmCurrent = new();
     private readonly Button _btnProfileWarmTargets = new();
+    private readonly Button _btnProfileWarmSwitch = new();
     private readonly Button _btnProfileWarmStop = new();
     private readonly Label _lblProfileWarmStatus = new();
+    private readonly ProgressBar _profileWarmBar = new();
     private CancellationTokenSource? _profileWarmCts;
     private bool _profileWarming;
+    private bool _cacheSwitchBusy;
+    private readonly Button _btnPurgeCache = new();
     private bool _profileImporting;
     private bool _loadingProfileTargets;
     private TabPage? _profilePage;
@@ -435,8 +439,22 @@ public sealed class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = true,
-            Margin = new Padding(0, 0, 0, 4),
+            Margin = new Padding(0, 0, 0, 0),
         };
+        _btnProfileWarmSwitch.Text = "一键预热加速";
+        _btnProfileWarmSwitch.Size = new Size(116, 27);
+        _btnProfileWarmSwitch.Margin = new Padding(0, 0, 8, 0);
+        _btnProfileWarmSwitch.BackColor = Color.FromArgb(31, 111, 181);
+        _btnProfileWarmSwitch.ForeColor = Color.White;
+        _btnProfileWarmSwitch.FlatStyle = FlatStyle.Flat;
+        _btnProfileWarmSwitch.Click += (_, _) => StartSwitchWarm();
+        _btnProfileWarmSwitch.EnabledChanged += (_, _) =>
+        {
+            _btnProfileWarmSwitch.BackColor = _btnProfileWarmSwitch.Enabled ? Color.FromArgb(31, 111, 181) : SystemColors.Control;
+            _btnProfileWarmSwitch.ForeColor = _btnProfileWarmSwitch.Enabled ? Color.White : SystemColors.GrayText;
+        };
+        warmBar.Controls.Add(_btnProfileWarmSwitch);
+
         _btnProfileWarmCurrent.Text = "按画像预热当前目标";
         _btnProfileWarmCurrent.Size = new Size(150, 27);
         _btnProfileWarmCurrent.Margin = new Padding(0, 0, 6, 0);
@@ -456,11 +474,42 @@ public sealed class MainForm : Form
         _btnProfileWarmStop.Click += (_, _) => _profileWarmCts?.Cancel();
         warmBar.Controls.Add(_btnProfileWarmStop);
 
-        _lblProfileWarmStatus.AutoSize = true;
-        _lblProfileWarmStatus.Margin = new Padding(0, 5, 0, 0);
-        _lblProfileWarmStatus.Text = "按画像预热：手动触发，读取不计入画像。";
-        warmBar.Controls.Add(_lblProfileWarmStatus);
-        root.Controls.Add(warmBar, 0, 3);
+        var warmPanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = false,
+            Height = 68,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        warmPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        warmPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
+        warmPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 14F));
+        warmPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 24F));
+        warmPanel.Controls.Add(warmBar, 0, 0);
+
+        _profileWarmBar.Dock = DockStyle.Fill;
+        _profileWarmBar.MinimumSize = new Size(0, 8);
+        _profileWarmBar.MaximumSize = new Size(int.MaxValue, 12);
+        _profileWarmBar.Height = 12;
+        _profileWarmBar.Margin = new Padding(0, 1, 0, 1);
+        warmPanel.Controls.Add(_profileWarmBar, 0, 1);
+
+        _lblProfileWarmStatus.AutoSize = false;
+        _lblProfileWarmStatus.Dock = DockStyle.Fill;
+        _lblProfileWarmStatus.TextAlign = ContentAlignment.MiddleLeft;
+        _lblProfileWarmStatus.Margin = new Padding(0);
+        _lblProfileWarmStatus.Text = "一键预热加速：卸载虚拟盘后切换缓存、再自动重挂原盘符；普通预热只做增量补充。";
+        warmPanel.Controls.Add(_lblProfileWarmStatus, 0, 2);
+
+        _profileOverviewTip.SetToolTip(_btnProfileWarmSwitch,
+            "把缓存切换为当前目标（按文件夹/按进程，非整体维度）的画像热数据：\r\n" +
+            "1. 点击后弹出一次确认框；确认后先卸载虚拟盘，预热完成后自动重新挂载回原盘符。\r\n" +
+            "2. 卸载期间若有程序仍在读写虚拟盘，可能出现读取错误或崩溃；请务必先退出相关游戏和软件。\r\n" +
+            "3. 卸载后无外部读写干扰：保留目标已有缓存、清理无关旧缓存，再按热度补入缺失数据（带进度条，可停止预热）。\r\n" +
+            "4. 读取不计入画像。普通“按画像预热当前目标/已启用目标”仍是挂载状态下增量补充、不动虚拟盘。");
+        root.Controls.Add(warmPanel, 0, 3);
 
         // 第 4 行：可视化概览（KPI 卡片 + 块利用率/分布 + 请求直方图 + 块大小建议）
         _profileOverview.Dock = DockStyle.Fill;
@@ -644,10 +693,11 @@ public sealed class MainForm : Form
     {
         var mounted = _router != null && ActiveProfile != null;
         var dim = CurrentProfileDimension;
-        _btnProfileExport.Enabled = !_profileImporting;
+        _btnProfileExport.Enabled = !_profileImporting && !_cacheSwitchBusy;
         _btnProfileImport.Enabled = !_profileImporting && !_profileWarming;
         _btnProfileWarmCurrent.Enabled = mounted && !_profileImporting && !_profileWarming && dim != ProfileDimension.Overall;
         _btnProfileWarmTargets.Enabled = mounted && !_profileImporting && !_profileWarming;
+        _btnProfileWarmSwitch.Enabled = mounted && !_profileImporting && !_profileWarming && dim != ProfileDimension.Overall;
         _btnProfileWarmStop.Visible = _profileWarming;
         _lstProfileTargets.Enabled = !_profileImporting && !_profileWarming;
         _btnProfileSaveFolder.Enabled = mounted && !_profileImporting && !_profileWarming && dim == ProfileDimension.Folder;
@@ -1097,15 +1147,16 @@ public sealed class MainForm : Form
 
     private void StartProfileWarm(bool targets)
     {
-        if (_profileWarming) return;
+        if (_profileWarming || _cacheSwitchBusy) return;
+        const string title = "按画像预热";
         if (_router == null || ActiveProfile == null)
         {
-            MessageBox.Show(this, "请先挂载虚拟盘，再按画像预热。", "按画像预热", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, "请先挂载虚拟盘，再按画像预热。", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         if (_profileImporting)
         {
-            MessageBox.Show(this, "正在导入访问画像，请稍候再预热。", "按画像预热", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, "正在导入访问画像，请稍候再预热。", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -1115,13 +1166,13 @@ public sealed class MainForm : Form
         {
             if (dim == ProfileDimension.Overall)
             {
-                MessageBox.Show(this, "按画像预热只支持“按文件夹”或“按进程”，请切换查看维度并选择目标。", "按画像预热",
+                MessageBox.Show(this, "按画像预热只支持“按文件夹”或“按进程”，请切换查看维度并选择目标。", title,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             if (target.Length == 0)
             {
-                MessageBox.Show(this, "请先选择或输入目标，再按画像预热。", "按画像预热", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, "请先选择或输入目标，再开始预热。", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
         }
@@ -1131,6 +1182,8 @@ public sealed class MainForm : Form
         _profileWarmCts = cts;
         _profileWarming = true;
         _lblProfileWarmStatus.Text = targets ? "预热已启用目标：准备中…" : $"预热 {target}：准备中…";
+        _profileWarmBar.Style = ProgressBarStyle.Marquee;
+        _profileWarmBar.Value = 0;
         UpdateProfileActionButtons();
 
         var options = new ProfileWarmOptions
@@ -1139,14 +1192,24 @@ public sealed class MainForm : Form
             Progress = p =>
             {
                 var label = p.Dimension == ProfileDimension.Process ? $"进程 {p.Target}" : $"文件夹 {p.Target}";
-                var text = $"预热中 [{label}] {p.FilesDone}/{p.FilesTotal}，热块 {p.BlocksWarmed}，读取 {CacheStatsSnapshot.FormatSize(p.Bytes)}";
+                var pct = p.FilesTotal > 0 ? (int)Math.Round(100.0 * p.FilesDone / p.FilesTotal) : 0;
+                var text = $"预热中 [{label}] {p.FilesDone}/{p.FilesTotal}（{pct}%），热块 {p.BlocksWarmed}，已写入 {CacheStatsSnapshot.FormatSize(p.Bytes)}";
                 SafeInvoke(() =>
                 {
-                    if (_profileWarming) _lblProfileWarmStatus.Text = text;
+                    if (!_profileWarming) return;
+                    if (p.FilesTotal > 0)
+                    {
+                        _profileWarmBar.Style = ProgressBarStyle.Continuous;
+                        _profileWarmBar.Maximum = p.FilesTotal;
+                        _profileWarmBar.Value = Math.Clamp(p.FilesDone, 0, p.FilesTotal);
+                    }
+                    _lblProfileWarmStatus.Text = text;
                 });
             },
         };
-        AppendLog(targets ? "开始按画像预热已启用目标（后台进行，读取不计入画像）..." : $"开始按画像预热 {target}（后台进行，读取不计入画像）...");
+        AppendLog(targets
+            ? "开始按画像预热已启用目标（后台进行，读取不计入画像）..."
+            : $"开始按画像预热 {target}（后台进行，读取不计入画像）...");
 
         Task.Run(() =>
         {
@@ -1178,6 +1241,8 @@ public sealed class MainForm : Form
         var cts = _profileWarmCts;
         _profileWarmCts = null;
         try { cts?.Cancel(); cts?.Dispose(); } catch { /* ignore */ }
+        _profileWarmBar.Style = ProgressBarStyle.Continuous;
+        _profileWarmBar.Value = 0;
         UpdateProfileActionButtons();
 
         if (error != null)
@@ -1206,8 +1271,260 @@ public sealed class MainForm : Form
         }
 
         _lblProfileWarmStatus.Text = canceled ? "预热已取消（完成部分有效）。" : anyCandidates ? "预热完成。" : "没有可预热的文件。";
-        var summary = string.Join("\r\n\r\n", lines);
-        MessageBox.Show(this, summary, "按画像预热", MessageBoxButtons.OK, anyCandidates ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        MessageBox.Show(this, string.Join("\r\n\r\n", lines), "按画像预热",
+            MessageBoxButtons.OK, anyCandidates ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+    }
+
+    /// <summary>
+    /// 一键预热加速（卸载切换版）：弹一次确认 → 卸载虚拟盘 → 用临时 PoolRouter 做差量切换预热 → 按原配置快照重挂原盘符。
+    /// 卸载期间没有任何前台进程能访问虚拟盘，从根上避免并发读写导致缓存回写、LRU 倒挂和带宽争抢。
+    /// </summary>
+    private void StartSwitchWarm()
+    {
+        const string title = "一键预热加速";
+        if (_profileWarming || _cacheSwitchBusy) return;
+        if (_router == null || _instance == null || _activePool == null || ActiveProfile == null)
+        {
+            MessageBox.Show(this, "请先挂载虚拟盘，再使用一键预热加速（它需要暂时卸载并重新挂载虚拟盘）。",
+                title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (_profileImporting)
+        {
+            MessageBox.Show(this, "正在导入访问画像，请稍候再预热。", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var dim = CurrentProfileDimension;
+        var target = (_cboProfileTarget.Text ?? string.Empty).Trim();
+        if (dim == ProfileDimension.Overall)
+        {
+            MessageBox.Show(this, "一键预热加速需要指定游戏目标：请把查看维度切换为“按文件夹”或“按进程”，并选择目标。",
+                title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (target.Length == 0)
+        {
+            MessageBox.Show(this, "请先选择或输入目标，再开始预热。", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        ProfileSwitchPlan switchPlan;
+        ProfileSwitchPreview preview;
+        PoolOptions poolSnapshot;
+        try
+        {
+            switchPlan = ProfileWarmer.BuildSwitchPlan(_router, dim, target);
+            if (switchPlan.FilesMatched == 0)
+            {
+                MessageBox.Show(this,
+                    $"目标「{target}」在访问画像中没有匹配的文件记录。\n\n未卸载虚拟盘、也未改动任何缓存。",
+                    title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            preview = ProfileWarmer.PreviewSwitch(_router, switchPlan);
+            poolSnapshot = ClonePoolOptions(_activePool);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "生成预热计划失败：" + ex.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        var label = dim == ProfileDimension.Process ? "进程" : "文件夹";
+        string cacheLine;
+        if (preview.HasAnythingToRemove)
+        {
+            cacheLine =
+                $"缓存切换计划：\r\n" +
+                $"  保留不动（已属于目标）：{preview.KeepFiles} 个整文件、{preview.KeepChunks} 个热块，共 {CacheStatsSnapshot.FormatSize(preview.KeepBytes)}\r\n" +
+                $"  清理无关旧缓存：{preview.RemoveFiles} 个整文件、{preview.RemoveChunks} 个热块，释放 {CacheStatsSnapshot.FormatSize(preview.RemoveBytes)}\r\n" +
+                $"  随后按热度补写缺失数据：预计约 {CacheStatsSnapshot.FormatSize(preview.EstimatedNewBytes)}（受 SSD 容量预算限制）";
+        }
+        else if (preview.HasCachedData)
+        {
+            cacheLine = $"当前缓存已全部属于目标范围、无需清理旧数据；随后按热度补齐缺失部分（预计约 {CacheStatsSnapshot.FormatSize(preview.EstimatedNewBytes)}）。";
+        }
+        else
+        {
+            cacheLine = $"当前 SSD 缓存为空、无需清理旧数据；随后直接预热目标「{switchPlan.Target}」的画像数据（预计约 {CacheStatsSnapshot.FormatSize(preview.EstimatedNewBytes)}）。";
+        }
+
+        var confirmText =
+            $"预热目标（{label}）：{switchPlan.Target}\r\n\r\n" +
+            $"一键预热加速期间将暂时卸载虚拟盘（{poolSnapshot.MountPoint}\\），完成后自动重新挂载到原盘符。\r\n\r\n" +
+            "请确保已完全退出正在使用虚拟盘的游戏和软件（包括后台启动器）。若有程序仍在占用，卸载后该程序可能出现读取错误或崩溃。\r\n\r\n" +
+            cacheLine + "\r\n\r\n" +
+            "确定现在卸载虚拟盘并继续吗？";
+
+        if (MessageBox.Show(this, confirmText, title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        _cacheSwitchBusy = true;
+        AppendLog($"一键预热加速：用户已确认，正在卸载虚拟盘 {poolSnapshot.MountPoint}\\ 以独占方式切换缓存…");
+        Unmount();
+        // Unmount 已释放旧 Router、块写入线程与 Dokan 实例，并把 _activePool 置空；界面按钮仍由 _cacheSwitchBusy 锁住。
+
+        _profileWarming = true;
+        var cts = new CancellationTokenSource();
+        _profileWarmCts = cts;
+        _lblProfileWarmStatus.Text = "一键预热加速：虚拟盘已卸载，正在初始化缓存引擎…";
+        _profileWarmBar.Style = ProgressBarStyle.Marquee;
+        _profileWarmBar.Value = 0;
+        UpdateProfileActionButtons();
+        UpdateButtons();
+        RefreshDirtyUi();
+
+        var options = new ProfileWarmOptions
+        {
+            CancellationToken = cts.Token,
+            Progress = p =>
+            {
+                var itemLabel = p.Dimension == ProfileDimension.Process ? $"进程 {p.Target}" : $"文件夹 {p.Target}";
+                var pct = p.FilesTotal > 0 ? (int)Math.Round(100.0 * p.FilesDone / p.FilesTotal) : 0;
+                var text = $"一键预热加速中 [{itemLabel}] {p.FilesDone}/{p.FilesTotal}（{pct}%），已写入 {CacheStatsSnapshot.FormatSize(p.Bytes)}（盘未挂载）";
+                SafeInvoke(() =>
+                {
+                    if (!_profileWarming) return;
+                    if (p.FilesTotal > 0)
+                    {
+                        _profileWarmBar.Style = ProgressBarStyle.Continuous;
+                        _profileWarmBar.Maximum = p.FilesTotal;
+                        _profileWarmBar.Value = Math.Clamp(p.FilesDone, 0, p.FilesTotal);
+                    }
+                    _lblProfileWarmStatus.Text = text;
+                });
+            },
+        };
+        AppendLog($"开始一键预热加速 {label}「{switchPlan.Target}」（虚拟盘已卸载，独占式差量切换，读取不计入画像）...");
+
+        Task.Run(() =>
+        {
+            ProfileSwitchResult? switchResult = null;
+            Exception? failure = null;
+            try
+            {
+                var tempPool = ClonePoolOptions(poolSnapshot);
+                using (var tempLog = new Log(tempPool.Cache.EffectiveLogFile, Log.ParseLevel(tempPool.Cache.LogLevel), false))
+                {
+                    try
+                    {
+                        // 独立作用域确保先 Dispose 临时引擎（排空块队列、关闭句柄）再触发重挂载
+                        using (var tempRouter = new PoolRouter(tempPool, tempLog))
+                        {
+                            tempRouter.Initialize();
+                            switchResult = ProfileWarmer.SwitchToTarget(tempRouter, switchPlan, options,
+                                stageStatus: text => SafeInvoke(() =>
+                                {
+                                    if (_profileWarming) _lblProfileWarmStatus.Text = text;
+                                }));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                failure ??= ex;
+            }
+
+            var resultCopy = switchResult;
+            SafeInvoke(() => CompleteSwitchWarmWithRemount(poolSnapshot, resultCopy, failure));
+        });
+    }
+
+    /// <summary>在 UI 线程执行：无论预热成功/取消/异常都按快照重挂原盘符，然后恢复界面并汇报结果。</summary>
+    private void CompleteSwitchWarmWithRemount(PoolOptions poolSnapshot, ProfileSwitchResult? switchResult, Exception? warmError)
+    {
+        _profileWarming = false;
+        var cts = _profileWarmCts;
+        _profileWarmCts = null;
+        try { cts?.Cancel(); cts?.Dispose(); } catch { /* ignore */ }
+        _profileWarmBar.Style = ProgressBarStyle.Marquee;
+        _lblProfileWarmStatus.Text = $"正在重新挂载虚拟盘（{poolSnapshot.MountPoint}\\）…";
+        AppendLog($"一键预热加速：预热阶段结束，正在按原配置快照重新挂载 {poolSnapshot.MountPoint}\\ …");
+
+        var remounted = false;
+        try
+        {
+            remounted = MountOrRemount(silent: true, confirmed: true, overridePool: poolSnapshot, persistSettings: false);
+        }
+        catch (Exception ex)
+        {
+            AppendLog("一键预热加速重新挂载异常：" + ex.Message);
+        }
+
+        _cacheSwitchBusy = false;
+        UpdateButtons();
+        RefreshDirtyUi();
+        UpdateStatus();
+        _profileWarmBar.Style = ProgressBarStyle.Continuous;
+        _profileWarmBar.Value = 0;
+        UpdateProfileActionButtons();
+
+        const string title = "一键预热加速";
+        if (warmError != null)
+        {
+            AppendLog(title + "失败：" + warmError.Message);
+            var remountNote = remounted ? "虚拟盘已重新挂载回原盘符。" : "注意：虚拟盘自动重新挂载失败（可能盘符被占用或驱动异常），请点击界面底部“挂载”按钮手动恢复。";
+            _lblProfileWarmStatus.Text = remounted ? "一键预热加速失败（已重新挂载虚拟盘）。" : "预热失败且自动重挂失败，请手动点“挂载”。";
+            MessageBox.Show(this, $"一键预热加速失败：{warmError.Message}\r\n\r\n{remountNote}",
+                title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        if (switchResult == null)
+        {
+            _lblProfileWarmStatus.Text = "没有可预热的文件。";
+            MessageBox.Show(this, "没有可预热的文件。" + (remounted ? "" : "\r\n\r\n注意：虚拟盘自动重挂失败，请点击“挂载”。"),
+                title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var warm = switchResult.Warm;
+        var warmText = FormatWarmResult(warm);
+        AppendLog(title + "：" + warmText.Replace("\r\n", "；"));
+
+        var canceled = switchResult.Canceled || warm.Canceled;
+        var anyCandidates = warm.Ok && !warm.NoCandidates;
+        var summaryLine = canceled
+            ? $"已取消：保留 {CacheStatsSnapshot.FormatSize(switchResult.KeptBytes)}，已清理 {CacheStatsSnapshot.FormatSize(switchResult.RemovedBytes)}，新写入 {CacheStatsSnapshot.FormatSize(warm.Bytes)}。"
+            : $"完成：保留 {CacheStatsSnapshot.FormatSize(switchResult.KeptBytes)}、清理 {CacheStatsSnapshot.FormatSize(switchResult.RemovedBytes)}、新写入 {CacheStatsSnapshot.FormatSize(warm.Bytes)}。";
+
+        if (remounted)
+        {
+            _lblProfileWarmStatus.Text = canceled
+                ? summaryLine + "（已取消并重新挂载）"
+                : summaryLine;
+        }
+        else
+        {
+            _lblProfileWarmStatus.Text = "自动重新挂载失败，请点击底栏“挂载”恢复虚拟盘。";
+        }
+
+        var header =
+            (remounted
+                ? $"虚拟盘已自动重新挂载到原盘符（{poolSnapshot.MountPoint}\\），挂载与前台读取已恢复。\r\n"
+                : "注意：虚拟盘自动重新挂载失败，请点击底栏“挂载”按钮手动恢复！\r\n") +
+            $"已按目标画像完成独占式差量切换（卸载期间无外部并发读写，已保留数据未重复读取）：\r\n" +
+            $"保留已有目标数据：{switchResult.KeptFiles} 个整文件、{switchResult.KeptChunks} 个热块（{CacheStatsSnapshot.FormatSize(switchResult.KeptBytes)}）\r\n" +
+            $"清理无关旧缓存：{switchResult.RemovedFiles} 个整文件、{switchResult.RemovedChunks} 个热块（释放 {CacheStatsSnapshot.FormatSize(switchResult.RemovedBytes)}）\r\n\r\n";
+        AppendLog(remounted ? "一键预热加速：虚拟盘已重新挂载完成。" : "一键预热加速：警告，自动重新挂载未完成。");
+        MessageBox.Show(this, header + warmText, title, MessageBoxButtons.OK,
+            !remounted || !anyCandidates ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+    }
+
+    private static PoolOptions ClonePoolOptions(PoolOptions source)
+    {
+        var json = JsonSerializer.Serialize(source, CacheOptions.JsonOptions);
+        var clone = JsonSerializer.Deserialize<PoolOptions>(json, CacheOptions.JsonOptions) ?? new PoolOptions();
+        clone.Normalize();
+        return clone;
     }
 
     private static string FormatWarmResult(ProfileWarmResult result)
@@ -1222,10 +1539,13 @@ public sealed class MainForm : Form
         if (result.NoCandidates)
             return $"{label}：{(result.FilesMatched == 0 ? "画像中没有匹配的记录" : "没有可预热的文件")}";
         var extra = result.Canceled ? "，已取消（完成部分有效）" : string.Empty;
+        var budgetNote = result.BudgetLimited
+            ? $"；已达容量预算跳过 文件 {result.FilesSkippedBudget} / 热块 {result.BlocksSkippedBudget}"
+            : string.Empty;
         return $"{label}：匹配 {result.FilesMatched} 个文件，本次计划 {result.FilesPlanned}，预热 {result.FilesWarmed} 个" +
                $"（跳过 已缓存 {result.FilesSkippedCached}/已更新 {result.FilesSkippedUpdated}/缺失 {result.FilesSkippedMissing}/离线 {result.FilesSkippedOffline}/空 {result.FilesSkippedEmpty}/无热块 {result.FilesSkippedNoBlocks}）；" +
                $"热块 计划 {result.BlocksPlanned}，本次预热 {result.BlocksWarmed}，已缓存 {result.BlocksSkippedCached}，失败 {result.BlocksFailed}；" +
-               $"读取 {CacheStatsSnapshot.FormatSize(result.Bytes)}，用时 {result.ElapsedMs} ms{extra}";
+               $"读取 {CacheStatsSnapshot.FormatSize(result.Bytes)}，用时 {result.ElapsedMs} ms{extra}{budgetNote}";
     }
 
     private static string SafeProfileFileToken(string text)
@@ -1342,9 +1662,10 @@ public sealed class MainForm : Form
         _btnUnmount.Click += (_, _) => UnmountByUser();
         bar.Controls.Add(_btnUnmount);
 
-        var btnPurge = new Button { Text = "清空缓存", Size = new Size(96, 32) };
-        btnPurge.Click += (_, _) => PurgeCache();
-        bar.Controls.Add(btnPurge);
+        _btnPurgeCache.Text = "清空缓存";
+        _btnPurgeCache.Size = new Size(96, 32);
+        _btnPurgeCache.Click += (_, _) => PurgeCache();
+        bar.Controls.Add(_btnPurgeCache);
 
         _btnLogToggle.Text = "显示日志";
         _btnLogToggle.Size = new Size(96, 32);
@@ -2467,7 +2788,7 @@ public sealed class MainForm : Form
         var current = CaptureSnapshot();
         _hasPendingChanges = current == null || !string.Equals(current, _appliedSnapshot, StringComparison.Ordinal);
 
-        _btnApply.Enabled = _hasPendingChanges;
+        _btnApply.Enabled = _hasPendingChanges && !_cacheSwitchBusy;
         if (_fontBold != null) _btnApply.Font = _hasPendingChanges ? _fontBold : Font;
         _lblDirty.Text = _hasPendingChanges ? "● 有未应用的更改" : "设置已应用";
         _lblDirty.ForeColor = _hasPendingChanges
@@ -2479,6 +2800,7 @@ public sealed class MainForm : Form
     /// <summary>点“应用设置”：校验 → 落盘 → 若已挂载则询问是否立刻重新挂载。</summary>
     private bool ApplyChanges()
     {
+        if (_cacheSwitchBusy) return false;
         var pool = BuildPool(out var error);
         if (pool == null)
         {
@@ -2735,8 +3057,11 @@ public sealed class MainForm : Form
 
     // ================= 挂载 / 卸载 =================
 
-    private bool MountOrRemount(bool silent = false, bool confirmed = false)
+    private bool MountOrRemount(bool silent = false, bool confirmed = false,
+        PoolOptions? overridePool = null, bool persistSettings = true)
     {
+        if (_cacheSwitchBusy && overridePool == null) return false;
+
         if (_instance != null)
         {
             if (!silent && !confirmed)
@@ -2750,7 +3075,9 @@ public sealed class MainForm : Form
             Unmount();
         }
 
-        var pool = BuildPool(out var error);
+        PoolOptions? pool = overridePool;
+        string? error = null;
+        if (pool == null) pool = BuildPool(out error);
         if (pool == null)
         {
             if (silent) AppendLog("自动挂载失败：" + (error ?? "参数有误"));
@@ -2791,14 +3118,17 @@ public sealed class MainForm : Form
             _instance = instance;
             _fileSystem = fileSystem;
             _activePool = pool;
-            _pool = pool;
-            _options = pool.Cache;
             _hitHistory.Clear();
 
-            SaveSettings(pool.Cache);
-            SavePool();
+            if (persistSettings)
+            {
+                _pool = pool;
+                _options = pool.Cache;
+                SaveSettings(pool.Cache);
+                SavePool();
+                MarkApplied();
+            }
             RefreshBackendList();
-            MarkApplied();
             UpdateButtons();
 
             StartIndexFill(router);
@@ -2884,7 +3214,7 @@ public sealed class MainForm : Form
 
     private void UnmountByUser()
     {
-        if (_instance == null) return;
+        if (_instance == null || _cacheSwitchBusy) return;
         var result = MessageBox.Show(this, "确定卸载虚拟盘？正在运行的程序会读取失败。", "卸载",
             MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (result != DialogResult.Yes) return;
@@ -2893,6 +3223,7 @@ public sealed class MainForm : Form
 
     private void Unmount()
     {
+        try { _profileWarmCts?.Cancel(); } catch { /* ignore */ }
         try { _fillCts?.Cancel(); } catch { /* ignore */ }
         _fillCts = null;
         _fillStatus = null;
@@ -2918,6 +3249,12 @@ public sealed class MainForm : Form
 
     private void PurgeCache()
     {
+        if (_cacheSwitchBusy || _profileWarming)
+        {
+            MessageBox.Show(this, "正在预热或切换缓存，请先点“停止预热”或等待预热完成后再清空缓存。", "清空缓存",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         if (MessageBox.Show(this, "确定清空 SSD 缓存？下次读取会重新从后端目录拉取。", "清空缓存",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
 
@@ -3195,7 +3532,9 @@ public sealed class MainForm : Form
     {
         var mounted = _instance != null;
         _btnMount.Text = mounted ? "重新挂载" : "挂载";
-        _btnUnmount.Enabled = mounted;
+        _btnMount.Enabled = !_cacheSwitchBusy;
+        _btnUnmount.Enabled = mounted && !_cacheSwitchBusy;
+        _btnPurgeCache.Enabled = !_cacheSwitchBusy;
 
         var hasSelection = SelectedBackend() != null;
         _btnRemoveBackend.Enabled = hasSelection && !mounted;
@@ -3310,6 +3649,15 @@ public sealed class MainForm : Form
 
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
+        if (_cacheSwitchBusy)
+        {
+            e.Cancel = true;
+            try { _profileWarmCts?.Cancel(); } catch { /* ignore */ }
+            MessageBox.Show(this, "一键预热加速正在收尾并重新挂载虚拟盘，请稍候（已触发停止预热）再关闭程序。",
+                "一键预热加速", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         if (!_exitRequested && _prefs.MinimizeToTray && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
@@ -3378,7 +3726,7 @@ public sealed class MainForm : Form
         var menu = new ContextMenuStrip();
         menu.Items.Add("显示主界面", null, (_, _) => RestoreWindow());
         menu.Items.Add("挂载 / 重新挂载", null, (_, _) => { if (!_closing) MountOrRemount(); });
-        menu.Items.Add("卸载", null, (_, _) => { if (_instance != null && !_closing) UnmountByUser(); });
+        menu.Items.Add("卸载", null, (_, _) => { if (_instance != null && !_closing && !_cacheSwitchBusy) UnmountByUser(); });
         menu.Items.Add("打开缓存目录", null, (_, _) => OpenPath(_txtCacheDir.Text.Trim()));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) =>

@@ -67,6 +67,7 @@ public sealed class ChunkCacheStore : IDisposable
     /// <summary>块级 LRU 队列：头部最近访问，尾部最久未访问。与整文件共用同一个上限，由 CacheEngine 统一淘汰。</summary>
     private readonly LinkedList<ChunkRecord> _lru = new();
     private readonly HashSet<string> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _cancelledWrites = new(StringComparer.OrdinalIgnoreCase);
     private int _writeFailureLogs;
     private readonly HashSet<string> _promoting = new(StringComparer.OrdinalIgnoreCase);
     private readonly CacheOptions _options;
@@ -228,6 +229,96 @@ public sealed class ChunkCacheStore : IDisposable
         }
 
         _log.Info($"块缓存索引加载完成：{loadedSets} 个文件 / {loadedChunks} 块，{CacheStatsSnapshot.FormatSize(TotalBytes)}");
+    }
+
+    /// <summary>导出当前块缓存集合快照（含每个集合已缓存块的索引与字节长度），供差量缓存切换做保留判断。</summary>
+    public List<CachedChunkSetSnapshot> SnapshotSets()
+    {
+        lock (_sync)
+        {
+            var list = new List<CachedChunkSetSnapshot>(_sets.Count);
+            foreach (var set in _sets.Values)
+            {
+                var pairs = new List<KeyValuePair<int, int>>(set.Chunks.Count);
+                foreach (var pair in set.Chunks) pairs.Add(new KeyValuePair<int, int>(pair.Key, pair.Value.Length));
+                list.Add(new CachedChunkSetSnapshot(set.VirtualPath, set.Length, set.LastWriteUtcTicks, set.ChunkSize, pairs));
+            }
+            return list;
+        }
+    }
+
+    /// <summary>
+    /// 差量保留指定块：删除不在 <paramref name="keepIndices"/> 内的块（含对应 RAM 热块与 Touched 标记），
+    /// 若集合被清空或块大小与当前配置不一致，则连同索引与目录一并移除。返回实际移除的块数与字节数。
+    /// </summary>
+    public (int RemovedChunks, long RemovedBytes) PruneExcept(string virtualPath, ISet<int> keepIndices)
+    {
+        List<string> filesToDelete = new();
+        List<string> ramKeysToRemove = new();
+        string? metaPath = null, dirPath = null;
+        var removedCount = 0;
+        long removedBytes = 0;
+
+        lock (_sync)
+        {
+            if (!_sets.TryGetValue(virtualPath, out var set)) return (0, 0);
+            if (set.ChunkSize != ChunkSize)
+            {
+                removedCount = set.Chunks.Count;
+                removedBytes = set.Bytes;
+                foreach (var chunk in set.Chunks.Values)
+                    ramKeysToRemove.Add(RamCacheStore.ChunkKey(virtualPath, ChunkSize, chunk.Index));
+                RemoveSetLocked(set);
+                metaPath = Path.Combine(ChunksDirectory, set.Key[..2], set.Key + ".json");
+                dirPath = set.Directory;
+            }
+            else
+            {
+                foreach (var pair in set.Chunks.ToList())
+                {
+                    if (keepIndices.Contains(pair.Key)) continue;
+                    var chunk = pair.Value;
+                    set.Chunks.Remove(pair.Key);
+                    UnlinkChunk(chunk);
+                    chunk.Set = null;
+                    set.Bytes -= chunk.Length;
+                    _totalBytes -= chunk.Length;
+                    _chunkCount--;
+                    removedCount++;
+                    removedBytes += chunk.Length;
+                    filesToDelete.Add(Path.Combine(set.Directory, pair.Key + ".bin"));
+                    ramKeysToRemove.Add(RamCacheStore.ChunkKey(virtualPath, ChunkSize, pair.Key));
+                    if (_pending.Contains(set.Key + ":" + pair.Key))
+                        _cancelledWrites.Add(set.Key + ":" + pair.Key);
+                    if (set.Touched != null)
+                    {
+                        var slot = pair.Key >> 3;
+                        if (slot < set.Touched.Length) set.Touched[slot] &= (byte)~(1 << (pair.Key & 7));
+                    }
+                }
+
+                if (_totalBytes < 0) _totalBytes = 0;
+                if (_chunkCount < 0) _chunkCount = 0;
+                if (set.Bytes < 0) set.Bytes = 0;
+
+                if (set.Chunks.Count == 0)
+                {
+                    RemoveSetLocked(set);
+                    metaPath = Path.Combine(ChunksDirectory, set.Key[..2], set.Key + ".json");
+                    dirPath = set.Directory;
+                }
+            }
+        }
+
+        foreach (var path in filesToDelete) TryDelete(path);
+        foreach (var key in ramKeysToRemove) _ram?.Remove(key);
+        if (metaPath != null)
+        {
+            TryDelete(metaPath);
+            if (dirPath != null) TryDeleteDirectory(dirPath);
+        }
+
+        return (removedCount, removedBytes);
     }
 
     /// <summary>查询某个文件的块缓存状态；块大小与当前配置不一致时视为无效。</summary>
@@ -575,6 +666,7 @@ public sealed class ChunkCacheStore : IDisposable
         {
             all = _sets.Values.ToList();
             _sets.Clear();
+            _cancelledWrites.Clear();
             _lru.Clear();
             _totalBytes = 0;
             _chunkCount = 0;
@@ -628,6 +720,7 @@ public sealed class ChunkCacheStore : IDisposable
     {
         lock (_sync)
         {
+            if (_cancelledWrites.Remove(item.PendingKey)) return;
             if (!_sets.TryGetValue(item.VirtualPath, out var current) || current.Key != item.Key) return;
         }
 
@@ -784,3 +877,11 @@ public sealed class ChunkCacheStore : IDisposable
         }
     }
 }
+
+/// <summary>块缓存集合快照：用于差量预热前对照目标热块集合。</summary>
+public sealed record CachedChunkSetSnapshot(
+    string VirtualPath,
+    long Length,
+    long LastWriteUtcTicks,
+    int ChunkSize,
+    List<KeyValuePair<int, int>> Chunks);

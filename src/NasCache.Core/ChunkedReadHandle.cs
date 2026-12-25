@@ -101,6 +101,9 @@ public sealed class ChunkedReadHandle : ICachedReadHandle
     /// 按画像预热：直接把指定的当前块从后端读入块缓存。
     /// 不依赖“非顺序重复访问”准入，也不写入访问画像（预热不是用户读取）。
     /// </summary>
+    /// <summary>该索引的块当前是否已缓存（预算判断时跳过已缓存块用）。</summary>
+    public bool IsBlockCached(int index) => index >= 0 && _store.HasChunk(_virtualPath, index);
+
     public bool WarmBlock(int index, out long bytes, out bool alreadyCached)
     {
         bytes = 0;

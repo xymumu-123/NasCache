@@ -40,6 +40,36 @@ public sealed class CacheEngine : IDisposable
     /// <summary>统计刷新回调（控制台/UI）。</summary>
     public Action<CacheStatsSnapshot>? OnStats;
 
+    /// <summary>导出当前 SSD 整文件缓存条目快照（差量切换用）。</summary>
+    public List<CacheEntry> GetCachedWholeFileEntries() => _ssd.SnapshotEntries();
+
+    /// <summary>导出当前块缓存集合快照（差量切换用）。</summary>
+    public List<CachedChunkSetSnapshot> GetCachedChunkSets() => _chunks.SnapshotSets();
+
+    /// <summary>该块是否已在块缓存中（SSD / 待落盘 / RAM 热块）。</summary>
+    public bool IsChunkCached(string virtualPath, int index) => _chunks.HasChunk(virtualPath, index);
+
+    /// <summary>仅在缓存条目版本仍与预期一致时移除该整文件缓存，并清理同源残留块缓存。</summary>
+    public bool RemoveCachedWholeFile(string virtualPath, long expectedLength, long expectedLastWriteUtcTicks, string reason)
+    {
+        if (!_ssd.Remove(virtualPath, reason, expectedLength, expectedLastWriteUtcTicks)) return false;
+        _ram?.RemoveOwner(virtualPath);
+        _chunks.Invalidate(virtualPath, reason);
+        lock (_fillLock)
+        {
+            if (_fills.TryGetValue(virtualPath, out var session))
+            {
+                session.Abandon();
+                _fills.TryRemove(virtualPath, out _);
+            }
+        }
+        return true;
+    }
+
+    /// <summary>只保留指定索引的块，清理该文件其余块缓存与 RAM 热块；返回移除块数与字节数。</summary>
+    public (int RemovedChunks, long RemovedBytes) PruneCachedChunks(string virtualPath, ISet<int> keepIndices) =>
+        _chunks.PruneExcept(virtualPath, keepIndices);
+
     /// <summary>该文件当前是否有整文件缓存（SSD 或 RAM）。用于按画像预热时跳过已缓存文件。</summary>
     public bool IsFileCached(string virtualPath)
     {
