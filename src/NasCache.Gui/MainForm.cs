@@ -143,6 +143,10 @@ public sealed class MainForm : Form
     private string _titleBase = "NasCache - 多路径聚合缓存加速";
     private Font? _fontBold;
 
+    // DPI 自适应：按 96 DPI 逻辑列宽保存各 ListView 初始列宽，句柄创建 / DPI 变化 / 缩放时按比例还原
+    private readonly Dictionary<ListView, int[]> _dpiListColumns = new();
+    private readonly Dictionary<ListView, int> _dpiStretchColumns = new();
+
     public MainForm(bool autoStart = false)
     {
         _autoStart = autoStart;
@@ -166,10 +170,11 @@ public sealed class MainForm : Form
     {
         Text = "NasCache - 多路径聚合缓存加速";
         StartPosition = FormStartPosition.CenterScreen;
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        Font = new Font("Microsoft YaHei UI", 9F);
         ClientSize = new Size(920, 990);
         MinimumSize = new Size(880, 720);
-        Font = new Font("Microsoft YaHei UI", 9F);
-        AutoScaleMode = AutoScaleMode.Dpi;
         _titleBase = Text;
         _fontBold = new Font(Font, FontStyle.Bold);
 
@@ -199,7 +204,110 @@ public sealed class MainForm : Form
         HookDirtyTracking(_rootLayout);
 
         FormClosing += OnFormClosing;
+        Load += (_, _) =>
+        {
+            ClampWindowToWorkingArea();
+            _chart.MinimumSize = new Size(0, ScaleLogical(96));
+            _barSsd.MinimumSize = new Size(0, ScaleLogical(14));
+        };
+        DpiChanged += (_, _) =>
+        {
+            if (IsDisposed) return;
+            BeginInvoke(() =>
+            {
+                if (IsDisposed) return;
+                ClampWindowToWorkingArea();
+                UpdateLogRowHeight();
+                _chart.MinimumSize = new Size(0, ScaleLogical(96));
+                _barSsd.MinimumSize = new Size(0, ScaleLogical(14));
+                if (_tierPanel.IsHandleCreated) ApplyTierPanelMinHeight();
+            });
+        };
         SystemEvents.SessionEnding += (_, _) => _exitRequested = true;
+    }
+
+    private float CurrentDpiFactor => DeviceDpi > 0 ? DeviceDpi / 96f : 1f;
+
+    private int ScaleLogical(int px) => Math.Max(1, (int)Math.Round(px * CurrentDpiFactor));
+
+    /// <summary>按当前工作区限制最小窗口尺寸与初始窗口高度，避免 2K/4K 缩放后窗口超出屏幕高度。</summary>
+    private void ClampWindowToWorkingArea()
+    {
+        if (WindowState != FormWindowState.Normal) return;
+        var wa = Screen.FromControl(this).WorkingArea;
+        var minW = Math.Min(ScaleLogical(880), wa.Width);
+        var minH = Math.Min(ScaleLogical(700), Math.Max(320, wa.Height - ScaleLogical(24)));
+        MinimumSize = new Size(minW, minH);
+
+        var maxW = Math.Max(minW, (int)Math.Round(wa.Width * 0.96));
+        var maxH = Math.Max(minH, wa.Height - ScaleLogical(16));
+        if (Height > maxH || Width > maxW)
+        {
+            var w = Math.Min(Width, maxW);
+            var h = Math.Min(Height, maxH);
+            Size = new Size(Math.Max(minW, w), Math.Max(minH, h));
+        }
+
+        if (Handle != IntPtr.Zero)
+        {
+            var x = Math.Clamp(Left, wa.Left, Math.Max(wa.Left, wa.Right - Width));
+            var y = Math.Clamp(Top, wa.Top, Math.Max(wa.Top, wa.Bottom - Height));
+            if (x != Left || y != Top) Location = new Point(x, y);
+        }
+    }
+
+    private void UpdateLogRowHeight()
+    {
+        if (_rootLayout == null) return;
+        _rootLayout.RowStyles[2] = new RowStyle(SizeType.Absolute, _logVisible ? ScaleLogical(154) : 0F);
+    }
+
+    private void SetupDpiColumns(ListView lv, int[] baseWidths, int stretchColumnIndex)
+    {
+        _dpiListColumns[lv] = baseWidths;
+        if (stretchColumnIndex >= 0) _dpiStretchColumns[lv] = stretchColumnIndex;
+        ApplyDpiColumns(lv);
+        lv.HandleCreated += (_, _) => ApplyDpiColumns(lv);
+        lv.DpiChangedAfterParent += (_, _) => ApplyDpiColumns(lv);
+        lv.Resize += (_, _) => ScheduleStretchColumn(lv);
+    }
+
+    private static int GetListDpi(ListView lv) =>
+        lv.IsHandleCreated && lv.DeviceDpi > 0 ? lv.DeviceDpi : 96;
+
+    private void ApplyDpiColumns(ListView lv) => ApplyDpiColumns(lv, GetListDpi(lv));
+
+    private void ApplyDpiColumns(ListView lv, int dpi)
+    {
+        if (lv.IsDisposed || !_dpiListColumns.TryGetValue(lv, out var baseWidths) || lv.Columns.Count < baseWidths.Length) return;
+        var s = dpi / 96f;
+        for (var i = 0; i < baseWidths.Length; i++)
+            lv.Columns[i].Width = Math.Max(24, (int)Math.Round(baseWidths[i] * s));
+        ApplyDpiStretchColumn(lv, dpi);
+    }
+
+    private void ScheduleStretchColumn(ListView lv)
+    {
+        if (lv.IsDisposed || !lv.IsHandleCreated || lv.Disposing) return;
+        BeginInvoke(() =>
+        {
+            if (!lv.IsDisposed && !lv.Disposing) ApplyDpiStretchColumn(lv);
+        });
+    }
+
+    private void ApplyDpiStretchColumn(ListView lv, int? dpiOverride = null)
+    {
+        if (lv.IsDisposed || !_dpiStretchColumns.TryGetValue(lv, out var stretchIdx) || stretchIdx >= lv.Columns.Count) return;
+        if (!_dpiListColumns.TryGetValue(lv, out var baseWidths) || stretchIdx >= baseWidths.Length) return;
+        var dpi = dpiOverride ?? (lv.IsHandleCreated && lv.DeviceDpi > 0 ? lv.DeviceDpi : (DeviceDpi > 0 ? DeviceDpi : 96));
+        var baseMin = Math.Max(40, (int)Math.Round(baseWidths[stretchIdx] * dpi / 96f));
+        // 拉伸列最小宽度允许收缩到合适下限，优先保证其余列完整显示、不出现横向滚动条
+        var minStretch = Math.Min(baseMin, Math.Max(80, (int)Math.Round(130 * dpi / 96f)));
+        var otherSum = 0;
+        for (var i = 0; i < lv.Columns.Count; i++)
+            if (i != stretchIdx) otherSum += lv.Columns[i].Width;
+        var target = Math.Max(minStretch, lv.ClientSize.Width - otherSum - Math.Max(8, (int)Math.Round(8 * dpi / 96f)));
+        if (lv.Columns[stretchIdx].Width != target) lv.Columns[stretchIdx].Width = target;
     }
 
     /// <summary>顶部常驻区：状态 + 指标 + SSD 占用条 + 命中率曲线。任何 Tab 下都可见。</summary>
@@ -211,7 +319,8 @@ public sealed class MainForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(12, 2, 12, 8),
+            // Padding.Top 必须大于标题字高：GroupBox 自算首选高度用 Padding.Top，实际子控件 Top 却排在标题下方
+            Padding = new Padding(12, Math.Max(22, Font.Height + 4), 12, 8),
             Margin = new Padding(0, 0, 0, 6),
         };
 
@@ -253,12 +362,14 @@ public sealed class MainForm : Form
             metrics.Controls.Add(label);
         }
 
-        _barSsd.Height = 12;
+        _barSsd.AutoSize = false;
+        _barSsd.MinimumSize = new Size(0, ScaleLogical(14));
         _barSsd.Dock = DockStyle.Fill;
         _barSsd.Margin = new Padding(0, 6, 0, 6);
 
         _chart.Dock = DockStyle.Fill;
         _chart.Margin = Padding.Empty;
+        _chart.MinimumSize = new Size(0, ScaleLogical(96));
         _chart.BackColor = Color.White;
         _chart.BorderStyle = BorderStyle.FixedSingle;
         _chart.Paint += DrawHitChart;
@@ -276,8 +387,8 @@ public sealed class MainForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26F));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 88F));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         layout.Controls.Add(_lblOfflineBanner, 0, 0);
         layout.Controls.Add(_lblStatus, 0, 1);
@@ -327,10 +438,10 @@ public sealed class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 220F));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 148F));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 100F));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 110F));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 168F));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 126F));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 104F));
 
         // 第 0 行：开关、状态、刷新、清空
         var topBar = new FlowLayoutPanel
@@ -477,28 +588,26 @@ public sealed class MainForm : Form
         var warmPanel = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            AutoSize = false,
-            Height = 68,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 3,
             Margin = new Padding(0, 0, 0, 4),
         };
         warmPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        warmPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
-        warmPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 14F));
-        warmPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 24F));
+        warmPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        warmPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        warmPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         warmPanel.Controls.Add(warmBar, 0, 0);
 
         _profileWarmBar.Dock = DockStyle.Fill;
-        _profileWarmBar.MinimumSize = new Size(0, 8);
-        _profileWarmBar.MaximumSize = new Size(int.MaxValue, 12);
-        _profileWarmBar.Height = 12;
-        _profileWarmBar.Margin = new Padding(0, 1, 0, 1);
+        _profileWarmBar.MinimumSize = new Size(0, 10);
+        _profileWarmBar.Margin = new Padding(0, 2, 0, 2);
         warmPanel.Controls.Add(_profileWarmBar, 0, 1);
 
-        _lblProfileWarmStatus.AutoSize = false;
+        _lblProfileWarmStatus.AutoSize = true;
         _lblProfileWarmStatus.Dock = DockStyle.Fill;
-        _lblProfileWarmStatus.TextAlign = ContentAlignment.MiddleLeft;
+        _lblProfileWarmStatus.Margin = new Padding(0, 1, 0, 1);
         _lblProfileWarmStatus.Margin = new Padding(0);
         _lblProfileWarmStatus.Text = "一键预热加速：卸载虚拟盘后切换缓存、再自动重挂原盘符；普通预热只做增量补充。";
         warmPanel.Controls.Add(_lblProfileWarmStatus, 0, 2);
@@ -536,11 +645,11 @@ public sealed class MainForm : Form
         _lstProfileFiles.MultiSelect = false;
         _lstProfileFiles.ShowItemToolTips = true;
         _lstProfileFiles.Columns.Add("热度", 78, HorizontalAlignment.Right);
-        _lstProfileFiles.Columns.Add("路径", 262);
+        _lstProfileFiles.Columns.Add("路径", 250);
         _lstProfileFiles.Columns.Add("打开", 56, HorizontalAlignment.Right);
-        _lstProfileFiles.Columns.Add("读取次数", 72, HorizontalAlignment.Right);
+        _lstProfileFiles.Columns.Add("读取次数", 76, HorizontalAlignment.Right);
         _lstProfileFiles.Columns.Add("读取量", 80, HorizontalAlignment.Right);
-        _lstProfileFiles.Columns.Add("平均利用率", 84, HorizontalAlignment.Right);
+        _lstProfileFiles.Columns.Add("平均利用率", 92, HorizontalAlignment.Right);
         _lstProfileFiles.Columns.Add("块数", 56, HorizontalAlignment.Right);
         _lstProfileFiles.Columns.Add("最后读取", 130);
         _lstProfileFiles.OwnerDraw = true;
@@ -549,6 +658,7 @@ public sealed class MainForm : Form
         _lstProfileFiles.DrawSubItem += OnProfileFileDrawSubItem;
         _lstProfileFiles.SelectedIndexChanged += (_, _) => LoadSelectedProfileBlocks();
         root.Controls.Add(_lstProfileFiles, 0, 5);
+        SetupDpiColumns(_lstProfileFiles, new[] { 78, 250, 56, 76, 80, 92, 56, 130 }, stretchColumnIndex: 1);
 
         // 第 6 行：热块
         var blockPanel = new TableLayoutPanel
@@ -580,6 +690,7 @@ public sealed class MainForm : Form
         _lstProfileBlocks.Columns.Add("最后读取", 140);
         blockPanel.Controls.Add(_lstProfileBlocks, 0, 1);
         root.Controls.Add(blockPanel, 0, 6);
+        SetupDpiColumns(_lstProfileBlocks, new[] { 60, 100, 80, 66, 72, 66, 84, 140 }, stretchColumnIndex: -1);
 
         // 第 7 行：已保存的目标（勾选=纳入“预热已启用目标”；独立块大小为预留位）
         var targetPanel = new TableLayoutPanel
@@ -605,7 +716,73 @@ public sealed class MainForm : Form
         root.Controls.Add(targetPanel, 0, 7);
 
         page.Controls.Add(root);
+        page.Resize += (_, _) => AdjustProfileRowHeights();
+        page.VisibleChanged += (_, _) => { if (page.Visible) AdjustProfileRowHeights(); };
+        page.HandleCreated += (_, _) => AdjustProfileRowHeights();
+        page.HandleCreated += (_, _) => UpdateWarmStatusWrapWidth(root, warmPanel);
+        page.Resize += (_, _) => UpdateWarmStatusWrapWidth(root, warmPanel);
         return page;
+    }
+
+    private void UpdateWarmStatusWrapWidth(TableLayoutPanel root, Control warmPanel)
+    {
+        var maxW = Math.Max(240, root.ClientSize.Width - root.Padding.Horizontal - warmPanel.Margin.Horizontal - ScaleLogical(8));
+        if (Math.Abs(_lblProfileWarmStatus.MaximumSize.Width - maxW) > 2)
+            _lblProfileWarmStatus.MaximumSize = new Size(maxW, 0);
+    }
+
+    /// <summary>
+    /// 画像页下半区三个列表的行高：先保证每个列表有舒适的最低可见行数（随 DPI 增长），
+    /// 页面还有富余高度时按比例分给三个列表，充分利用 2K/4K 屏幕空间。
+    /// </summary>
+    private void AdjustProfileRowHeights()
+    {
+        if (_profilePage == null || IsDisposed || !_profilePage.IsHandleCreated) return;
+        if (rootLayoutOfProfile() is not { } root) return;
+        var rowHeights = root.GetRowHeights();
+        if (rowHeights.Length < 8 || rowHeights[4] <= 0) return;
+
+        var headerH = ScaleLogical(26);
+        var filesItemH = EstimateListItemHeight(_lstProfileFiles);
+        var blockItemH = EstimateListItemHeight(_lstProfileBlocks);
+        var filesBase = headerH + filesItemH * 6 + ScaleLogical(10);
+        var blocksLabelH = _lblProfileBlocks.GetPreferredSize(new Size(Math.Max(100, root.ClientSize.Width), int.MaxValue)).Height;
+        var blocksBase = blocksLabelH + headerH + blockItemH * 3 + ScaleLogical(16);
+        var targetsLabelH = ScaleLogical(24);
+        var targetsItemH = Math.Max(ScaleLogical(20), _lstProfileTargets.Font.Height + ScaleLogical(5));
+        var targetsBase = targetsLabelH + targetsItemH * 3 + ScaleLogical(14);
+
+        var topSum = rowHeights.Take(5).Sum() + root.Padding.Vertical + ScaleLogical(16);
+        var baseSum = filesBase + blocksBase + targetsBase;
+        var avail = _profilePage.ClientSize.Height - topSum;
+        var extra = Math.Max(0, avail - baseSum);
+
+        var h5 = filesBase + (int)Math.Round(extra * 0.50);
+        var h6 = blocksBase + (int)Math.Round(extra * 0.30);
+        var h7 = targetsBase + (int)Math.Round(extra * 0.20);
+
+        bool changed = false;
+        foreach (var (idx, target) in new[] { (5, h5), (6, h6), (7, h7) })
+        {
+            if (Math.Abs(root.RowStyles[idx].Height - target) >= 2)
+            {
+                root.RowStyles[idx] = new RowStyle(SizeType.Absolute, target);
+                changed = true;
+            }
+        }
+        if (changed) root.PerformLayout();
+    }
+
+    private TableLayoutPanel? rootLayoutOfProfile() => _profilePage?.Controls.OfType<TableLayoutPanel>().FirstOrDefault();
+
+    private int EstimateListItemHeight(ListView lv)
+    {
+        if (lv.Items.Count > 0)
+        {
+            var h = lv.Items[0].Bounds.Height;
+            if (h > 0) return h;
+        }
+        return Math.Max(ScaleLogical(20), lv.Font.Height + ScaleLogical(7));
     }
 
     private ProfileRecorder? ActiveProfile => _router?.Profile;
@@ -796,6 +973,8 @@ public sealed class MainForm : Form
                 _lstProfileFiles.Items.Add(item);
             }
             _lstProfileFiles.EndUpdate();
+            ApplyDpiStretchColumn(_lstProfileFiles);
+            ScheduleStretchColumn(_lstProfileFiles);
 
             if (_profileSelectedPath != null)
             {
@@ -875,43 +1054,49 @@ public sealed class MainForm : Form
 
     private void OnProfileFileDrawItem(object? sender, DrawListViewItemEventArgs e)
     {
-        var selected = e.Item != null && e.Item.Selected;
-        using var bg = new SolidBrush(selected ? SystemColors.Highlight : _lstProfileFiles.BackColor);
-        e.Graphics.FillRectangle(bg, e.Bounds);
-        using var line = new Pen(Color.FromArgb(236, 239, 243));
-        e.Graphics.DrawLine(line, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+        // 刻意不在 DrawItem 中刷整行背景：OwnerDraw 下悬停只回调部分子列时，刷整行会把未回调列的文字盖掉。
+        // 每一格的背景、文字、条形与底线全部在 DrawSubItem 内一次性画完，杜绝悬停/局部重绘丢字。
+        e.DrawDefault = false;
     }
 
     private void OnProfileFileDrawSubItem(object? sender, DrawListViewSubItemEventArgs e)
     {
-        var row = e.Item?.Tag as ProfileFileRow;
-        if (row == null || (e.ColumnIndex != 0 && e.ColumnIndex != 5))
-        {
-            e.DrawDefault = true;
-            return;
-        }
+        e.DrawDefault = false;
+        if (e.Item == null || e.SubItem == null) return;
 
         var g = e.Graphics;
         var bounds = e.Bounds;
-        var selected = e.Item!.Selected;
+        var selected = e.Item.Selected;
         using (var bg = new SolidBrush(selected ? SystemColors.Highlight : _lstProfileFiles.BackColor))
             g.FillRectangle(bg, bounds);
         var foreground = selected ? SystemColors.HighlightText : _lstProfileFiles.ForeColor;
-        var textRect = new Rectangle(bounds.X + 2, bounds.Y, Math.Max(4, bounds.Width - 4), Math.Max(10, bounds.Height - 5));
 
-        if (e.ColumnIndex == 0)
+        var row = e.Item.Tag as ProfileFileRow;
+        var hasBar = row != null && (e.ColumnIndex == 0 || (e.ColumnIndex == 5 && row.BlockCount > 0));
+        var s = Math.Max(1f, (float)(bounds.Height / 21.0));
+        var barH = Math.Max(2, (int)Math.Round(2.5 * Math.Min(s, 3.0)));
+        var barBottomGap = Math.Max(1, (int)Math.Round(2 * s));
+        var textBottomReserve = hasBar ? barH + barBottomGap + Math.Max(2, (int)Math.Round(2 * s)) : 0;
+
+        var padH = Math.Max(3, (int)Math.Round(4 * Math.Min(s, 2.5)));
+        var textRect = new Rectangle(bounds.X + padH, bounds.Y + 1,
+            Math.Max(4, bounds.Width - padH * 2), Math.Max(8, bounds.Height - 2 - textBottomReserve));
+        var align = e.Header?.TextAlign switch
         {
-            TextRenderer.DrawText(g, row.Heat.ToString("0.##"), _lstProfileFiles.Font, textRect, foreground,
-                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            HorizontalAlignment.Right => TextFormatFlags.Right,
+            HorizontalAlignment.Center => TextFormatFlags.HorizontalCenter,
+            _ => TextFormatFlags.Left,
+        };
+        TextRenderer.DrawText(g, e.SubItem.Text, _lstProfileFiles.Font, textRect, foreground,
+            align | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+
+        if (row != null && e.ColumnIndex == 0)
+        {
             DrawProfileCellBar(g, bounds, HeatBarFraction(row.Heat), selected, Color.FromArgb(31, 111, 181));
         }
-        else
+        else if (row != null && e.ColumnIndex == 5 && row.BlockCount > 0)
         {
-            var hasBlocks = row.BlockCount > 0;
-            TextRenderer.DrawText(g, hasBlocks ? row.AvgUtilization.ToString("P0") : "—", _lstProfileFiles.Font, textRect, foreground,
-                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
-            if (hasBlocks)
-                DrawProfileCellBar(g, bounds, Math.Clamp(row.AvgUtilization, 0, 1), selected, UtilBarColor(row.AvgUtilization));
+            DrawProfileCellBar(g, bounds, Math.Clamp(row.AvgUtilization, 0, 1), selected, UtilBarColor(row.AvgUtilization));
         }
 
         using var line = new Pen(Color.FromArgb(236, 239, 243));
@@ -925,10 +1110,14 @@ public sealed class MainForm : Form
         return Math.Clamp(Math.Log10(1 + heat) / Math.Log10(1 + _profileHeatMax), 0, 1);
     }
 
-    private static void DrawProfileCellBar(Graphics g, Rectangle bounds, double fraction, bool selected, Color color)
+    private void DrawProfileCellBar(Graphics g, Rectangle bounds, double fraction, bool selected, Color color)
     {
         fraction = Math.Clamp(fraction, 0, 1);
-        var trackRect = new Rectangle(bounds.X + 5, Math.Max(bounds.Y, bounds.Bottom - 5), Math.Max(4, bounds.Width - 10), 3);
+        var s = Math.Max(1.0, CurrentDpiFactor);
+        var barH = Math.Max(2, (int)Math.Round(2.5 * Math.Min(s, 3.0)));
+        var gap = Math.Max(1, (int)Math.Round(2 * s));
+        var padX = Math.Max(4, (int)Math.Round(6 * s));
+        var trackRect = new Rectangle(bounds.X + padX, Math.Max(bounds.Y, bounds.Bottom - barH - gap), Math.Max(4, bounds.Width - padX * 2), barH);
         using var track = new SolidBrush(selected ? Color.FromArgb(110, 255, 255, 255) : Color.FromArgb(232, 236, 241));
         g.FillRectangle(track, trackRect);
         if (fraction <= 0) return;
@@ -1638,9 +1827,11 @@ public sealed class MainForm : Form
         var bar = new FlowLayoutPanel
         {
             Dock = DockStyle.Bottom,
-            Height = 52,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(0, 48),
             FlowDirection = FlowDirection.RightToLeft,
-            Padding = new Padding(12, 10, 12, 10),
+            Padding = new Padding(12, 8, 12, 8),
             WrapContents = false,
         };
 
@@ -1687,7 +1878,7 @@ public sealed class MainForm : Form
 
         _logVisible = !_logVisible;
         _logGroup.Visible = _logVisible;
-        _rootLayout.RowStyles[2].Height = _logVisible ? 154F : 0F;
+        UpdateLogRowHeight();
         _btnLogToggle.Text = _logVisible ? "隐藏日志" : "显示日志";
 
         if (_logVisible)
@@ -1726,7 +1917,7 @@ public sealed class MainForm : Form
                 : PlacementPolicy.Sequential;
             SavePool();
         };
-        AddRow(grid, "放置策略：", _cboPlacement,
+        AddRow(grid, "放置策略：", FlowRow(_cboPlacement),
             "只决定新建文件落在哪个后端；文件一旦落地就不再迁移。");
 
         _numReserveGb.Width = 90;
@@ -1761,7 +1952,7 @@ public sealed class MainForm : Form
             Margin = Padding.Empty,
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 158F));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 162F));
 
         _lstBackends.View = View.Details;
         _lstBackends.FullRowSelect = true;
@@ -1770,10 +1961,11 @@ public sealed class MainForm : Form
         _lstBackends.HideSelection = false;
         _lstBackends.Dock = DockStyle.Fill;
         _lstBackends.Margin = new Padding(0, 2, 8, 2);
-        _lstBackends.Columns.Add("路径", 340);
-        _lstBackends.Columns.Add("类型", 76);
-        _lstBackends.Columns.Add("模式", 56);
-        _lstBackends.Columns.Add("可用 / 总量", 168);
+        _lstBackends.Columns.Add("路径", 210);
+        _lstBackends.Columns.Add("类型", 64);
+        _lstBackends.Columns.Add("模式", 52);
+        _lstBackends.Columns.Add("可用 / 总量", 128);
+        SetupDpiColumns(_lstBackends, new[] { 210, 64, 52, 128 }, stretchColumnIndex: 0);
         _lstBackends.SelectedIndexChanged += (_, _) => UpdateButtons();
         _lstBackends.DoubleClick += (_, _) => ToggleSelectedReadOnly();
 
@@ -1828,6 +2020,19 @@ public sealed class MainForm : Form
 
         layout.Controls.Add(_lstBackends, 0, 0);
         layout.Controls.Add(side, 1, 0);
+
+        // 右侧按钮堆叠高度随 DPI 变化时，行最小高度同步增长，避免 AutoSize/固定行把底部按钮挤掉
+        void SyncBackendMinHeight()
+        {
+            var colW = Math.Max(ScaleLogical(120), side.Width);
+            var sideH = side.GetPreferredSize(new Size(colW, int.MaxValue)).Height;
+            var minH = Math.Max(ScaleLogical(180), sideH + ScaleLogical(4));
+            if (Math.Abs(layout.MinimumSize.Height - minH) > 1)
+                layout.MinimumSize = new Size(0, minH);
+        }
+        layout.SizeChanged += (_, _) => SyncBackendMinHeight();
+        side.Resize += (_, _) => SyncBackendMinHeight();
+        layout.HandleCreated += (_, _) => SyncBackendMinHeight();
         return layout;
     }
 
@@ -1868,15 +2073,18 @@ public sealed class MainForm : Form
 
         _lblRatioHint.AutoSize = true;
         _lblRatioHint.ForeColor = Color.Gray;
-        AddRow(grid, "", _lblRatioHint);
+        _lblRatioHint.Tag = "wrap-hint";
+        AddSpanRow(grid, _lblRatioHint, 0);
 
         // ---- 文件分档：两个阈值必须放在一起，否则用户看不到彼此的约束关系 ----
         _tierPanel.Dock = DockStyle.Fill;
-        _tierPanel.Height = 76;
         _tierPanel.BackColor = Color.White;
         _tierPanel.Margin = new Padding(0, 2, 0, 0);
         _tierPanel.Paint += DrawTierBar;
-        AddSpanRow(grid, _tierPanel, 76);
+        _tierPanel.HandleCreated += (_, _) => ApplyTierPanelMinHeight();
+        _tierPanel.SizeChanged += (_, _) => ApplyTierPanelMinHeight();
+        ApplyTierPanelMinHeight();
+        AddSpanRow(grid, _tierPanel, 0);
 
         _numMaxFileMb.Width = 92;
         _numMaxFileMb.Minimum = 0;
@@ -1899,8 +2107,9 @@ public sealed class MainForm : Form
 
         _lblTierHint.AutoSize = true;
         _lblTierHint.ForeColor = Color.Gray;
-        _lblTierHint.MaximumSize = new Size(820, 0);
+        _lblTierHint.Tag = "wrap-hint";
         AddSpanRow(grid, _lblTierHint, 0);
+        UpdateGridHintWidths(grid);
 
         _numBlockKb.Width = 92;
         _numBlockKb.Minimum = 64;
@@ -1924,7 +2133,7 @@ public sealed class MainForm : Form
         _numBackendConcurrency.Maximum = 32;
         _numBackendConcurrency.Increment = 1;
         _numBackendConcurrency.Value = 4;
-        AddRow(grid, "后端并发回源：", _numBackendConcurrency,
+        AddRow(grid, "后端并发回源：", FlowRow(_numBackendConcurrency),
             "越大从后端拉取越快，但后端压力也越高。网络后端建议 2–4。");
 
         _chkPrefetch.Text = "后台补全小文件缓存";
@@ -2020,6 +2229,55 @@ public sealed class MainForm : Form
     }
 
     /// <summary>文件分档可视化：横轴按对数刻度（1MB–10GB），让默认值也看得见。</summary>
+    private float TierDpiScale => (_tierPanel.IsHandleCreated ? _tierPanel.DeviceDpi : DeviceDpi) / 96f;
+
+    private void ApplyTierPanelMinHeight()
+    {
+        if (_tierPanel.IsDisposed || !_tierPanel.IsHandleCreated) return;
+        using var g = _tierPanel.CreateGraphics();
+        using var font = new Font("Microsoft YaHei UI", 8F);
+        var width = _tierPanel.Width > 80 ? _tierPanel.Width : ScaleLogical(700);
+        var geom = ComputeTierGeometry(g, font, width, out _);
+        var minH = (int)Math.Ceiling(geom.LegendBottom + geom.S * 8);
+        if (Math.Abs(_tierPanel.MinimumSize.Height - minH) > 1)
+            _tierPanel.MinimumSize = new Size(0, minH);
+        _tierPanel.Invalidate();
+    }
+
+    private static (float Left, float Right, float BarTop, float BarHeight, float TicksTextY, float LegendY, float LegendBottom, float S)
+        ComputeTierGeometry(Graphics g, Font font, int panelWidth, out float labelH)
+    {
+        var s = Math.Max(1f, g.DpiY / 96f);
+        float S(float px) => Math.Max(1f, (float)Math.Round(px * s));
+        labelH = g.MeasureString("国Ag100%", font).Height;
+
+        var left = S(10f);
+        var right = Math.Max(left + S(60f), panelWidth - S(14f));
+        var barTop = labelH + S(8f);
+        var barHeight = S(20f);
+        var ticksTextY = barTop + barHeight + S(7f);
+        var legendY = ticksTextY + labelH + S(8f);
+        var legendRowH = Math.Max(S(11f), labelH) + S(4f);
+
+        // 图例按实测宽度依次排布，不够放时自动换行
+        var swatch = S(10f);
+        var lx = left;
+        var ly = legendY;
+        foreach (var text in new[] { "内存 + SSD", "只进 SSD", "大文件块缓存" })
+        {
+            var tw = g.MeasureString(text, font).Width;
+            var itemW = swatch + S(5f) + tw + S(18f);
+            if (lx > left && lx + itemW > right)
+            {
+                lx = left;
+                ly += legendRowH;
+            }
+            lx += itemW;
+        }
+        var legendBottom = ly + Math.Max(S(11f), labelH);
+        return (left, right, barTop, barHeight, ticksTextY, legendY, legendBottom, s);
+    }
+
     private void DrawTierBar(object? sender, PaintEventArgs e)
     {
         var g = e.Graphics;
@@ -2028,11 +2286,14 @@ public sealed class MainForm : Form
         var back = _tierPanel.BackColor;
         g.Clear(back == Color.Transparent ? Color.White : back);
 
-        var left = 10F;
-        var right = Math.Max(left + 60F, _tierPanel.Width - 14F);
+        using var font = new Font("Microsoft YaHei UI", 8F);
+        var geom = ComputeTierGeometry(g, font, _tierPanel.Width, out var labelH);
+        float S(float px) => Math.Max(1f, (float)Math.Round(px * geom.S));
+        var left = geom.Left;
+        var right = geom.Right;
         var width = right - left;
-        const float barTop = 24F;
-        const float barHeight = 20F;
+        var barTop = geom.BarTop;
+        var barHeight = geom.BarHeight;
 
         const double maxLog = 4.0103d; // 10240MB ≈ 10GB
         float X(double mb) => left + (float)(Math.Log10(Math.Max(mb, 1d)) / maxLog * width);
@@ -2051,8 +2312,7 @@ public sealed class MainForm : Form
         using var ssdBrush = new SolidBrush(Color.FromArgb(33, 150, 243));
         using var chunkBrush = new SolidBrush(Color.FromArgb(176, 176, 176));
         using var borderPen = new Pen(Color.FromArgb(198, 198, 198));
-        using var whitePen = new Pen(Color.White, 1.6F);
-        using var font = new Font("Microsoft YaHei UI", 8F);
+        using var whitePen = new Pen(Color.White, Math.Max(1.2F, 1.6F * geom.S));
         using var textBrush = new SolidBrush(Color.FromArgb(72, 72, 72));
 
         if (x1 > x0) g.FillRectangle(ramBrush, x0, barTop, x1 - x0, barHeight);
@@ -2067,37 +2327,55 @@ public sealed class MainForm : Form
         foreach (var (mb, label) in ticks)
         {
             var x = X(mb);
-            g.DrawLine(borderPen, x, barTop + barHeight, x, barTop + barHeight + 3);
+            g.DrawLine(borderPen, x, barTop + barHeight, x, barTop + barHeight + S(3f));
             var size = g.MeasureString(label, font);
-            var tx = Math.Clamp(x - size.Width / 2F, left, right - size.Width);
-            g.DrawString(label, font, textBrush, tx, barTop + barHeight + 4);
+            var tx = Math.Clamp(x - size.Width / 2F, left, Math.Max(left, right - size.Width));
+            g.DrawString(label, font, textBrush, tx, geom.TicksTextY);
         }
 
-        DrawTierMarker(g, x1, ramMb > 0 ? $"{ramMb:0}MB" : null, left, right, barTop, barHeight, whitePen, font, textBrush);
-        DrawTierMarker(g, x2, fileUnbounded ? null : $"{fileMb:0}MB", left, right, barTop, barHeight, whitePen, font, textBrush);
+        var markerTextY = barTop - labelH - S(4f);
+        DrawTierMarker(g, x1, ramMb > 0 ? $"{ramMb:0}MB" : null, left, right, barTop, barHeight, markerTextY, whitePen, font, textBrush);
+        DrawTierMarker(g, x2, fileUnbounded ? null : $"{fileMb:0}MB", left, right, barTop, barHeight, markerTextY, whitePen, font, textBrush);
 
-        // 图例
-        var legendY = barTop + barHeight + 18;
-        DrawLegend(g, left, legendY, ramBrush, "内存 + SSD", font, textBrush);
-        DrawLegend(g, left + 118, legendY, ssdBrush, "只进 SSD", font, textBrush);
-        DrawLegend(g, left + 216, legendY, chunkBrush, "大文件块缓存", font, textBrush);
+        // 图例：按实测文本宽度递增 X，窄宽度自动换行，永不互相重叠
+        var swatch = S(10f);
+        var legendRowH = Math.Max(swatch, labelH) + S(4f);
+        var lx = left;
+        var ly = geom.LegendY;
+        foreach (var (text, brush) in new[]
+        {
+            ("内存 + SSD", ramBrush), ("只进 SSD", ssdBrush), ("大文件块缓存", chunkBrush),
+        })
+        {
+            var tw = g.MeasureString(text, font).Width;
+            var itemW = swatch + S(5f) + tw + S(18f);
+            if (lx > left && lx + itemW > right)
+            {
+                lx = left;
+                ly += legendRowH;
+            }
+            DrawLegend(g, lx, ly, brush, text, font, textBrush, swatch, S(5f), labelH);
+            lx += itemW;
+        }
     }
 
     private static void DrawTierMarker(Graphics g, float x, string? text, float left, float right,
-        float barTop, float barHeight, Pen pen, Font font, Brush brush)
+        float barTop, float barHeight, float textY, Pen pen, Font font, Brush brush)
     {
         if (text == null || x <= left + 1 || x >= right - 1) return;
 
         g.DrawLine(pen, x, barTop, x, barTop + barHeight);
         var size = g.MeasureString(text, font);
-        var tx = Math.Clamp(x - size.Width / 2F, left, right - size.Width);
-        g.DrawString(text, font, brush, tx, 2);
+        var tx = Math.Clamp(x - size.Width / 2F, left, Math.Max(left, right - size.Width));
+        g.DrawString(text, font, brush, tx, textY);
     }
 
-    private static void DrawLegend(Graphics g, float x, float y, Brush fill, string text, Font font, Brush brush)
+    private static void DrawLegend(Graphics g, float x, float y, Brush fill, string text, Font font, Brush brush,
+        float swatchSize, float gap, float textHeight)
     {
-        g.FillRectangle(fill, x, y + 2, 10, 10);
-        g.DrawString(text, font, brush, x + 14, y - 1);
+        var sy = y + Math.Max(0, (textHeight - swatchSize) / 2F);
+        g.FillRectangle(fill, x, sy, swatchSize, swatchSize);
+        g.DrawString(text, font, brush, x + swatchSize + gap, y);
     }
 
     // ================= Tab 三：一致性 =================
@@ -2149,7 +2427,7 @@ public sealed class MainForm : Form
         _cboLogLevel.Items.AddRange(new object[] { "Debug", "Info", "Warn", "Error" });
         _cboLogLevel.Width = 140;
         _cboLogLevel.SelectedIndex = 1;
-        AddRow(grid, "日志级别：", _cboLogLevel,
+        AddRow(grid, "日志级别：", FlowRow(_cboLogLevel),
             "Debug 会记录每个文件的缓存决策，排查问题时才需要打开。");
 
         _txtLogFile.Width = 360;
@@ -2293,7 +2571,7 @@ public sealed class MainForm : Form
 
     // ================= 布局小工具 =================
 
-    private static TableLayoutPanel CreateGrid()
+    private TableLayoutPanel CreateGrid()
     {
         var grid = new TableLayoutPanel
         {
@@ -2307,7 +2585,20 @@ public sealed class MainForm : Form
         };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 186F));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        grid.SizeChanged += (_, _) => UpdateGridHintWidths(grid);
+        grid.HandleCreated += (_, _) => UpdateGridHintWidths(grid);
         return grid;
+    }
+
+    private void UpdateGridHintWidths(TableLayoutPanel grid)
+    {
+        if (grid.IsDisposed) return;
+        var maxW = Math.Max(240, grid.ClientSize.Width - grid.Padding.Horizontal - ScaleLogical(20));
+        foreach (var lbl in grid.Controls.OfType<Label>().Where(l => Equals(l.Tag, "wrap-hint")))
+        {
+            if (Math.Abs(lbl.MaximumSize.Width - maxW) > 2)
+                lbl.MaximumSize = new Size(maxW, 0);
+        }
     }
 
     private static void AddRow(TableLayoutPanel grid, string labelText, Control control,
@@ -2315,15 +2606,18 @@ public sealed class MainForm : Form
     {
         var row = grid.RowCount;
         grid.RowCount += 1;
-        grid.RowStyles.Add(height > 0
-            ? new RowStyle(SizeType.Absolute, height)
-            : new RowStyle(SizeType.AutoSize));
+        // height > 0 时作为最小高度参与 AutoSize，内容（如按钮列）更高时自动撑开行高，避免固定像素裁切
+        grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var label = NewLabel(labelText);
         label.Margin = new Padding(0, height > 0 ? 8 : 6, 8, 2);
 
         control.Margin = new Padding(0, 4, 8, 4);
-        if (height > 0) control.Dock = DockStyle.Fill;
+        if (height > 0)
+        {
+            control.MinimumSize = new Size(0, height);
+            control.Dock = DockStyle.Fill;
+        }
 
         grid.Controls.Add(label, 0, row);
         grid.Controls.Add(control, 1, row);
@@ -2334,6 +2628,7 @@ public sealed class MainForm : Form
         grid.RowCount += 1;
         grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var hintLabel = NewLabel(hint, Color.Gray);
+        hintLabel.Tag = "wrap-hint";
         hintLabel.MaximumSize = new Size(780, 0);
         hintLabel.Margin = new Padding(0, 0, 0, 8);
         grid.Controls.Add(hintLabel, 0, row);
@@ -2344,12 +2639,11 @@ public sealed class MainForm : Form
     {
         var row = grid.RowCount;
         grid.RowCount += 1;
-        grid.RowStyles.Add(height > 0
-            ? new RowStyle(SizeType.Absolute, height)
-            : new RowStyle(SizeType.AutoSize));
+        grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         control.Dock = DockStyle.Fill;
         control.Margin = new Padding(0, 2, 0, 2);
+        if (height > 0) control.MinimumSize = new Size(0, height);
         grid.Controls.Add(control, 0, row);
         grid.SetColumnSpan(control, 2);
     }
@@ -2360,7 +2654,7 @@ public sealed class MainForm : Form
         {
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            WrapContents = false,
+            WrapContents = true,
             FlowDirection = FlowDirection.LeftToRight,
             Margin = new Padding(0, 2, 0, 2),
             Padding = Padding.Empty,
@@ -2427,6 +2721,8 @@ public sealed class MainForm : Form
         finally
         {
             _lstBackends.EndUpdate();
+            ApplyDpiStretchColumn(_lstBackends);
+            ScheduleStretchColumn(_lstBackends);
         }
 
         if (selected != null)
@@ -3482,10 +3778,23 @@ public sealed class MainForm : Form
         graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         graphics.Clear(Color.White);
 
-        var plot = new Rectangle(10, 18, Math.Max(10, _chart.Width - 20), Math.Max(10, _chart.Height - 32));
+        var s = Math.Max(1f, (_chart.IsHandleCreated ? _chart.DeviceDpi : DeviceDpi) / 96f);
+        int S(int px) => Math.Max(1, (int)Math.Round(px * s));
+        using var font = new Font("Microsoft YaHei UI", 8F);
+        var labelBoxH = TextRenderer.MeasureText(graphics, "100%", font, new Size(int.MaxValue, int.MaxValue),
+            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Height + S(3);
+        var rightGutter = TextRenderer.MeasureText(graphics, "100%", font, new Size(int.MaxValue, int.MaxValue),
+            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + S(14);
+
+        // 顶部留标题栏高度，右侧留 100%/0% 刻度栏宽度，避免文字画出右边界或与标题重叠
+        var topBand = labelBoxH + S(5);
+        var leftPad = S(10);
+        var plot = new Rectangle(leftPad, topBand,
+            Math.Max(10, _chart.Width - leftPad - rightGutter - S(4)),
+            Math.Max(10, _chart.Height - topBand - S(10)));
+
         using var gridPen = new Pen(Color.FromArgb(235, 235, 235));
         using var axisPen = new Pen(Color.FromArgb(210, 210, 210));
-        using var font = new Font("Microsoft YaHei UI", 8F);
         using var brush = new SolidBrush(Color.Gray);
 
         for (var i = 0; i <= 4; i++)
@@ -3506,14 +3815,17 @@ public sealed class MainForm : Form
                 points[i] = new PointF(x, plot.Bottom - (float)(value * plot.Height));
             }
 
-            using var linePen = new Pen(Color.FromArgb(0, 120, 215), 2F);
+            using var linePen = new Pen(Color.FromArgb(0, 120, 215), Math.Max(1.5F, 2F * s));
             graphics.DrawLines(linePen, points);
         }
 
-        graphics.DrawString("100%", font, brush, plot.Right + 2, plot.Top - 2);
-        graphics.DrawString("0%", font, brush, plot.Right + 2, plot.Bottom - 12);
-        graphics.DrawString($"命中率曲线（最近 {_hitHistory.Count} 秒，每秒采样）", font, brush,
-            plot.Left + 2, plot.Top - 15);
+        TextRenderer.DrawText(graphics, "100%", font, new Rectangle(plot.Right + S(4), plot.Top - labelBoxH / 2, rightGutter - S(4), labelBoxH),
+            Color.Gray, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        TextRenderer.DrawText(graphics, "0%", font, new Rectangle(plot.Right + S(4), plot.Bottom - labelBoxH / 2, rightGutter - S(4), labelBoxH),
+            Color.Gray, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        TextRenderer.DrawText(graphics, $"命中率曲线（最近 {_hitHistory.Count} 秒，每秒采样）", font,
+            new Rectangle(plot.Left + S(2), S(2), plot.Width - S(4), labelBoxH), Color.Gray,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
     }
 
     private void UpdateTrayText(PoolStats? stats)

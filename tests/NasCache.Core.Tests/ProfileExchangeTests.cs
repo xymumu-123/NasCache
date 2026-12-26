@@ -99,7 +99,7 @@ public sealed class ProfileExchangeTests : IDisposable
             Assert.Equal("overall", header.GetProperty("dim").GetString());
             Assert.Equal("", header.GetProperty("target").GetString());
             Assert.Equal(source.MachineId, header.GetProperty("machine").GetString());
-            Assert.Equal("0.5.0", header.GetProperty("app").GetString());
+            Assert.Equal("0.5.1", header.GetProperty("app").GetString());
             Assert.Equal(2, header.GetProperty("files").GetInt32());
             Assert.Equal(2, header.GetProperty("blocks").GetInt32());
             Assert.Equal(2, header.GetProperty("processes").GetInt32());
@@ -210,7 +210,7 @@ public sealed class ProfileExchangeTests : IDisposable
         Assert.Equal(ProfileDimension.Folder, header!.Dimension);
         Assert.Equal(@"\Game", header.Target);
         Assert.Equal(rec.MachineId, header.MachineId);
-        Assert.Equal("0.5.0", header.App);
+        Assert.Equal("0.5.1", header.App);
         Assert.Equal(2, header.Files);
         Assert.Equal(1, header.Blocks);
         Assert.Equal(0, header.Processes);
@@ -278,7 +278,7 @@ public sealed class ProfileExchangeTests : IDisposable
         Assert.Equal("", header.MachineId);
         Assert.False(header.IsMachineBound);
         Assert.True(header.CanShare);
-        Assert.Equal("0.5.0", header.App);
+        Assert.Equal("0.5.1", header.App);
 
         var body = string.Join("\n", lines.Skip(1));
         Assert.DoesNotContain("launcher.exe", body, StringComparison.OrdinalIgnoreCase);
